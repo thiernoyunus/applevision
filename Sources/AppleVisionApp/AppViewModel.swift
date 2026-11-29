@@ -7,11 +7,27 @@ import AppleVisionCore
 @MainActor
 final class AppViewModel: ObservableObject {
     @Published var droppedURLs: [URL] = []
-    @Published var outputDirectory: URL
-    @Published var outputMode: ArabicOutputMode = .both
-    @Published var exportChoice: DocumentExportChoice = .text
-    @Published var pdfTextMode: PDFTextMode = .preferEmbeddedText
-    @Published var reviewBeforeExport = true
+    @Published var outputDirectory: URL {
+        didSet { defaults.set(outputDirectory.path, forKey: Self.outputDirectoryDefaultsKey) }
+    }
+    @Published var outputMode: ArabicOutputMode = .both {
+        didSet { defaults.set(outputMode.rawValue, forKey: Self.outputModeDefaultsKey) }
+    }
+    @Published var exportChoice: DocumentExportChoice = .text {
+        didSet { defaults.set(exportChoice.rawValue, forKey: Self.exportChoiceDefaultsKey) }
+    }
+    @Published var pdfTextMode: PDFTextMode = .preferEmbeddedText {
+        didSet { defaults.set(pdfTextMode.rawValue, forKey: Self.pdfTextModeDefaultsKey) }
+    }
+    @Published var reviewBeforeExport = true {
+        didSet { defaults.set(reviewBeforeExport, forKey: Self.reviewBeforeExportDefaultsKey) }
+    }
+    /// Files that could not be read during the last run. They are skipped so the rest of the batch still exports.
+    @Published var skippedFiles: [SkippedInputFile] = []
+    /// Plain text of the last export, so it can be copied without opening the file.
+    @Published var lastExportedPlainText: String?
+    /// Set while asking the user whether to throw away an unfinished review for newly added files.
+    @Published var pendingReplacementURLs: [URL]?
     @Published var isProcessing = false
     @Published var statusMessage = "Drop images or folders to begin."
     @Published var statusDetail = "Drop images or folders to begin."
@@ -25,7 +41,9 @@ final class AppViewModel: ObservableObject {
     @Published var appleIntelligenceErrors: [String: String] = [:]
     @Published var appleIntelligenceLoadingIssueIDs: Set<String> = []
     @Published var isGeneratingAppleIntelligenceForAllFlaggedLines = false
-    @Published var translateReviewedDocument = false
+    @Published var translateReviewedDocument = false {
+        didSet { defaults.set(translateReviewedDocument, forKey: Self.translateDocumentDefaultsKey) }
+    }
     @Published var translationProvider: TranslationProvider = .apple {
         didSet {
             saveTranslationPreferences()
@@ -52,6 +70,9 @@ final class AppViewModel: ObservableObject {
     @Published var estimatedTimeRemaining: String?
 
     private var pendingExportPayload: PendingExportPayload?
+    private var processingTask: Task<Void, Never>?
+    private var pendingExportedPlainText: String?
+    private var isExportInFlight = false
     private var pendingTranslationExport: PendingTranslationExport?
     private let defaults = UserDefaults.standard
 
@@ -69,6 +90,23 @@ final class AppViewModel: ObservableObject {
 
     var hasFullReview: Bool {
         fullReviewState != nil
+    }
+
+    /// True when the checkpoint has flagged lines to show. Clean documents go straight to full review.
+    var hasCheckpointIssues: Bool {
+        !(reviewReport?.issues.isEmpty ?? true)
+    }
+
+    var hasUnsavedReviewEdits: Bool {
+        fullReviewState?.pages.contains { page in page.lines.contains(where: \.hasChanges) } ?? false
+    }
+
+    var editedLineCount: Int {
+        fullReviewState?.pages.reduce(0) { $0 + $1.lines.filter(\.hasChanges).count } ?? 0
+    }
+
+    var canCancelProcessing: Bool {
+        isProcessing && processingTask != nil
     }
 
     var selectedReviewPage: ReviewedPage? {
@@ -140,8 +178,10 @@ final class AppViewModel: ObservableObject {
     }
 
     init() {
-        self.outputDirectory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        let fallbackDirectory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory())
+        self.outputDirectory = Self.restoredOutputDirectory(from: UserDefaults.standard) ?? fallbackDirectory
+        restoreExportPreferences()
         restoreTranslationPreferences()
         if let storedKey = try? OpenAIKeychainStore().loadAPIKey() {
             self.openAIAPIKey = storedKey
@@ -170,18 +210,120 @@ final class AppViewModel: ObservableObject {
         }
 
         dispatchGroup.notify(queue: .main) {
-            self.resetReviewState()
-            self.droppedURLs = accumulator.urls.sorted(by: InputOrdering.isNaturalPageBefore)
-            if self.droppedURLs.isEmpty {
+            let urls = accumulator.urls
+            if urls.isEmpty {
                 self.statusMessage = AppleVisionError.dropFailed.localizedDescription
                 self.statusDetail = "Try dropping files again."
             } else {
-                self.statusMessage = "Waiting for Files"
-                self.statusDetail = "Ready to process \(self.droppedURLs.count) dropped item(s)."
+                self.addInputs(urls)
             }
         }
 
         return true
+    }
+
+    /// Opens a file picker so files can be added without dragging.
+    func chooseInputFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.image, .pdf, .folder]
+        panel.prompt = "Add"
+        panel.message = "Choose images, PDFs, or folders to read."
+
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            addInputs(panel.urls)
+        }
+    }
+
+    /// Adds files to the current list. Adding to a finished run starts a fresh list;
+    /// adding while a review has unsaved edits asks first.
+    func addInputs(_ urls: [URL]) {
+        guard !isProcessing else {
+            statusMessage = "Still Processing"
+            statusDetail = "Wait for the current run to finish, or cancel it, before adding files."
+            return
+        }
+
+        if hasPendingExport {
+            if hasUnsavedReviewEdits {
+                pendingReplacementURLs = urls
+                return
+            }
+            replaceInputs(with: urls)
+            return
+        }
+
+        // A finished run's files are done; new files start a new batch.
+        let base = generatedFiles.isEmpty ? droppedURLs : []
+        if !generatedFiles.isEmpty {
+            resetReviewState()
+        }
+        setInputs(base + urls)
+    }
+
+    /// Confirms the "discard review?" prompt raised by `addInputs`.
+    func confirmReplacingReview() {
+        guard let urls = pendingReplacementURLs else {
+            return
+        }
+        pendingReplacementURLs = nil
+        replaceInputs(with: urls)
+    }
+
+    func cancelReplacingReview() {
+        pendingReplacementURLs = nil
+    }
+
+    func removeInput(_ url: URL) {
+        guard !isProcessing, !hasPendingExport else {
+            return
+        }
+        setInputs(droppedURLs.filter { $0 != url })
+    }
+
+    func clearInputs() {
+        guard !isProcessing else {
+            return
+        }
+        resetReviewState()
+        skippedFiles = []
+        lastExportedPlainText = nil
+        droppedURLs = []
+        statusMessage = "Drop images or folders to begin."
+        statusDetail = "Drop images or folders to begin."
+    }
+
+    /// Throws away the current review and goes back to the file list.
+    func discardReview() {
+        resetReviewState()
+        statusMessage = "Review Discarded"
+        statusDetail = "Nothing was saved. Process the files again or add new ones."
+    }
+
+    private func replaceInputs(with urls: [URL]) {
+        resetReviewState()
+        setInputs(urls)
+    }
+
+    private func setInputs(_ urls: [URL]) {
+        var seen = Set<String>()
+        let unique = urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
+        droppedURLs = unique.sorted(by: InputOrdering.isNaturalPageBefore)
+        skippedFiles = []
+        if droppedURLs.isEmpty {
+            statusMessage = "Drop images or folders to begin."
+            statusDetail = "Drop images or folders to begin."
+        } else {
+            statusMessage = "Waiting for Files"
+            statusDetail = "Ready to process \(droppedURLs.count) item(s)."
+        }
+    }
+
+    func cancelProcessing() {
+        processingTask?.cancel()
+        statusDetail = "Stopping after the current page..."
     }
 
     func chooseOutputDirectory() {
@@ -199,6 +341,24 @@ final class AppViewModel: ObservableObject {
 
     func openOutputDirectory() {
         NSWorkspace.shared.open(outputDirectory)
+    }
+
+    func revealGeneratedFile(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func openGeneratedFile(_ url: URL) {
+        NSWorkspace.shared.open(url)
+    }
+
+    func copyExportedText() {
+        guard let text = lastExportedPlainText else {
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        statusMessage = "Copied"
+        statusDetail = "The reviewed text is on your clipboard."
     }
 
     func revealSource(for issue: OCRReviewIssue) {
@@ -239,6 +399,8 @@ final class AppViewModel: ObservableObject {
 
         isProcessing = true
         generatedFiles = []
+        skippedFiles = []
+        lastExportedPlainText = nil
         reviewReport = nil
         fullReviewState = nil
         reviewMode = nil
@@ -265,7 +427,8 @@ final class AppViewModel: ObservableObject {
         let reviewBeforeExport = reviewBeforeExport
         let startedAt = ContinuousClock.now
 
-        Task.detached {
+        processingTask = Task.detached {
+            let skipped = SkippedFileAccumulator()
             do {
                 let resolvedURLs = try InputResolver(recursive: true).resolve(urls: inputURLs)
                 let requestOptions = OCRRequestOptions(
@@ -275,73 +438,85 @@ final class AppViewModel: ObservableObject {
                     usesLanguageCorrection: true,
                     pdfTextMode: pdfTextMode
                 )
-                let results = try OCRService(options: requestOptions).process(urls: resolvedURLs) { update in
-                    Task { @MainActor in
-                        self.applyProgress(update, startedAt: startedAt)
+                let results = try OCRService(options: requestOptions).process(
+                    urls: resolvedURLs,
+                    progress: { update in
+                        Task { @MainActor in
+                            self.applyProgress(update, startedAt: startedAt)
+                        }
+                    },
+                    onFailure: { url, error in
+                        skipped.append(SkippedInputFile(url: url, reason: error.localizedDescription))
                     }
+                )
+                try Task.checkCancellation()
+
+                let skippedFiles = skipped.files
+                guard !results.isEmpty else {
+                    let reason = skippedFiles.first?.reason ?? "No text could be read."
+                    throw AppleVisionError.noSupportedInputs("None of the files could be read. \(reason)")
                 }
+
                 let baseName = Self.makeBaseName(from: inputURLs)
                 let reviewReport = OCRReviewService().review(results: results)
+                let payload = PendingExportPayload(
+                    outputDirectory: outputDirectory,
+                    baseName: baseName,
+                    outputMode: outputMode,
+                    exportChoice: exportChoice,
+                    results: results,
+                    reviewIssues: reviewReport.issues
+                )
 
-                if reviewBeforeExport, !reviewReport.issues.isEmpty {
-                    let payload = PendingExportPayload(
-                        outputDirectory: outputDirectory,
-                        baseName: baseName,
-                        outputMode: outputMode,
-                        exportChoice: exportChoice,
-                        results: results,
-                        reviewIssues: reviewReport.issues
-                    )
+                await MainActor.run {
+                    self.processingTask = nil
+                    self.skippedFiles = skippedFiles
+                    self.pendingExportPayload = payload
+                    self.progressValue = 1
+                    self.completedUnitCount = self.totalUnitCount
+                    self.currentProcessingLabel = nil
+                    self.estimatedTimeRemaining = nil
 
-                    await MainActor.run {
-                        self.pendingExportPayload = payload
-                        self.reviewReport = reviewReport
-                        self.fullReviewState = Self.makeFullReviewState(results: results, issues: reviewReport.issues)
+                    guard reviewBeforeExport else {
+                        // Export straight away, but through the same path as a reviewed export
+                        // so translation and the copy-text action still work.
+                        self.reviewReport = reviewReport.issues.isEmpty ? nil : reviewReport
+                        self.exportPendingOutputs()
+                        return
+                    }
+
+                    self.reviewReport = reviewReport
+                    self.fullReviewState = Self.makeFullReviewState(results: results, issues: reviewReport.issues)
+                    self.appleIntelligenceAvailability = AppleIntelligenceReviewService.availability()
+                    self.isProcessing = false
+
+                    if reviewReport.issues.isEmpty {
+                        // Nothing looks wrong, but the user asked to review, so open the reading desk directly.
+                        self.reviewMode = .fullReview
+                        self.statusMessage = "Ready to Review"
+                        self.statusDetail = "No suspicious lines found. Read through the pages, then export."
+                    } else {
                         self.reviewMode = .checkpoint
-                        self.appleIntelligenceAvailability = AppleIntelligenceReviewService.availability()
-                        self.appleIntelligenceSuggestions = [:]
-                        self.appleIntelligenceErrors = [:]
-                        self.appleIntelligenceLoadingIssueIDs = []
-                        self.isGeneratingAppleIntelligenceForAllFlaggedLines = false
-                        self.pendingTranslationExport = nil
-                        self.translationErrorMessage = nil
-                        self.isTranslatingReviewedDocument = false
-                        self.progressValue = 1
-                        self.completedUnitCount = self.totalUnitCount
-                        self.currentProcessingLabel = nil
-                        self.estimatedTimeRemaining = nil
                         self.statusMessage = "Review Suggested"
                         self.statusDetail = "Check \(reviewReport.issueCount) suspicious line(s) before exporting."
-                        self.isProcessing = false
                     }
-                } else {
-                    let artifacts = try Self.makeExportArtifacts(
-                        from: results,
-                        outputMode: outputMode,
-                        exportChoice: exportChoice
-                    )
-                    let writtenFiles = try Self.writeArtifacts(
-                        artifacts,
-                        baseName: baseName,
-                        outputDirectory: outputDirectory
-                    )
-
-                    await MainActor.run {
-                        self.generatedFiles = writtenFiles
-                        self.reviewReport = reviewReport.issues.isEmpty ? nil : reviewReport
-                        self.progressValue = 1
-                        self.completedUnitCount = self.totalUnitCount
-                        self.currentProcessingLabel = nil
-                        self.estimatedTimeRemaining = nil
-                        self.statusMessage = "Completed"
-                        self.statusDetail = "Saved \(writtenFiles.count) file(s) to \(outputDirectory.path)."
-                        self.isProcessing = false
+                    if !skippedFiles.isEmpty {
+                        self.statusDetail += " \(skippedFiles.count) file(s) could not be read and were skipped."
                     }
                 }
             } catch {
+                let skippedFiles = skipped.files
                 await MainActor.run {
-                    self.statusMessage = error.localizedDescription
-                    self.statusDetail = "Processing stopped before completion."
+                    self.processingTask = nil
+                    self.skippedFiles = skippedFiles
+                    if error is CancellationError {
+                        self.statusMessage = "Cancelled"
+                        self.statusDetail = "Processing was stopped. Nothing was saved."
+                    } else {
+                        self.statusMessage = error.localizedDescription
+                        self.statusDetail = "Processing stopped before completion."
+                    }
+                    self.progressValue = 0
                     self.currentProcessingLabel = nil
                     self.estimatedTimeRemaining = nil
                     self.isProcessing = false
@@ -351,9 +526,10 @@ final class AppViewModel: ObservableObject {
     }
 
     func exportPendingOutputs() {
-        guard let payload = pendingExportPayload else {
+        guard let payload = pendingExportPayload, !isExportInFlight else {
             return
         }
+        isExportInFlight = true
         let translateReviewedDocument = translateReviewedDocument
         let translationProvider = translationProvider
         let translationTarget = translationTarget
@@ -370,22 +546,57 @@ final class AppViewModel: ObservableObject {
             from: fullReviewState,
             fallback: payload.results
         )
-        let artifacts: [PendingExportArtifact]
-        do {
-            artifacts = try Self.makeExportArtifacts(
-                from: reviewedResults,
-                outputMode: payload.outputMode,
-                exportChoice: payload.exportChoice
-            )
-        } catch {
-            pendingTranslationExport = nil
-            isTranslatingReviewedDocument = false
-            isProcessing = false
-            statusMessage = error.localizedDescription
-            statusDetail = "Unable to assemble export artifacts."
-            return
-        }
+        let reviewedPlainText = Self.renderReviewedPlainText(from: reviewedResults)
+        pendingExportedPlainText = payload.outputMode == .withoutHarakat
+            ? ArabicTextTransformer.removeHarakat(from: reviewedPlainText)
+            : reviewedPlainText
+        let exportChoice = payload.exportChoice
+        let outputMode = payload.outputMode
 
+        // Building a searchable PDF can take a while on long documents, so do it off the main thread.
+        Task {
+            let artifacts: [PendingExportArtifact]
+            do {
+                artifacts = try await Task.detached(priority: .userInitiated) {
+                    try Self.makeExportArtifacts(
+                        from: reviewedResults,
+                        outputMode: outputMode,
+                        exportChoice: exportChoice
+                    )
+                }.value
+            } catch {
+                isExportInFlight = false
+                pendingTranslationExport = nil
+                isTranslatingReviewedDocument = false
+                isProcessing = false
+                statusMessage = error.localizedDescription
+                statusDetail = "Unable to assemble export artifacts."
+                return
+            }
+
+            continueExport(
+                with: artifacts,
+                payload: payload,
+                reviewedPlainText: reviewedPlainText,
+                translateReviewedDocument: translateReviewedDocument,
+                translationProvider: translationProvider,
+                translationTarget: translationTarget,
+                openAITranslationModel: openAITranslationModel,
+                openAIAPIKey: openAIAPIKey
+            )
+        }
+    }
+
+    private func continueExport(
+        with artifacts: [PendingExportArtifact],
+        payload: PendingExportPayload,
+        reviewedPlainText: String,
+        translateReviewedDocument: Bool,
+        translationProvider: TranslationProvider,
+        translationTarget: DocumentTranslationTarget,
+        openAITranslationModel: OpenAITranslationModel,
+        openAIAPIKey: String
+    ) {
         if translateReviewedDocument {
             if !canTranslateReviewedDocument {
                 completeReviewedExport(
@@ -395,8 +606,6 @@ final class AppViewModel: ObservableObject {
                 )
                 return
             }
-
-            let reviewedPlainText = Self.renderReviewedPlainText(from: reviewedResults)
 
             if translationProvider == .apple {
                 pendingTranslationExport = PendingTranslationExport(
@@ -442,6 +651,11 @@ final class AppViewModel: ObservableObject {
     }
 
     private func applyProgress(_ update: OCRProgressUpdate, startedAt: ContinuousClock.Instant) {
+        // Progress updates hop to the main actor asynchronously, so a late one can arrive after
+        // the run finished or was cancelled. Ignore those so they don't overwrite the final status.
+        guard isProcessing, processingTask != nil, !(processingTask?.isCancelled ?? true) else {
+            return
+        }
         totalUnitCount = update.totalUnitCount
         completedUnitCount = update.completedUnitCount
         progressValue = update.totalUnitCount > 0 ? Double(update.completedUnitCount) / Double(update.totalUnitCount) : 0
@@ -526,6 +740,44 @@ final class AppViewModel: ObservableObject {
             openAITranslationModel = model
         }
     }
+
+    private func restoreExportPreferences() {
+        if let stored = defaults.string(forKey: Self.outputModeDefaultsKey),
+           let mode = ArabicOutputMode(rawValue: stored) {
+            outputMode = mode
+        }
+        if let stored = defaults.string(forKey: Self.exportChoiceDefaultsKey),
+           let choice = DocumentExportChoice(rawValue: stored) {
+            exportChoice = choice
+        }
+        if let stored = defaults.string(forKey: Self.pdfTextModeDefaultsKey),
+           let mode = PDFTextMode(rawValue: stored) {
+            pdfTextMode = mode
+        }
+        if defaults.object(forKey: Self.reviewBeforeExportDefaultsKey) != nil {
+            reviewBeforeExport = defaults.bool(forKey: Self.reviewBeforeExportDefaultsKey)
+        }
+        translateReviewedDocument = defaults.bool(forKey: Self.translateDocumentDefaultsKey)
+    }
+
+    /// Returns the last output folder if it still exists, so a moved or deleted folder falls back to Downloads.
+    private static func restoredOutputDirectory(from defaults: UserDefaults) -> URL? {
+        guard let path = defaults.string(forKey: outputDirectoryDefaultsKey) else {
+            return nil
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return nil
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private static let outputDirectoryDefaultsKey = "export.outputDirectory"
+    private static let outputModeDefaultsKey = "export.outputMode"
+    private static let exportChoiceDefaultsKey = "export.choice"
+    private static let pdfTextModeDefaultsKey = "export.pdfTextMode"
+    private static let reviewBeforeExportDefaultsKey = "export.reviewBeforeExport"
+    private static let translateDocumentDefaultsKey = "translation.enabled"
 
     private func saveTranslationPreferences() {
         defaults.set(translationProvider.rawValue, forKey: Self.translationProviderDefaultsKey)
@@ -617,6 +869,9 @@ final class AppViewModel: ObservableObject {
 
     private func resetReviewState() {
         pendingExportPayload = nil
+        isExportInFlight = false
+        pendingExportedPlainText = nil
+        pendingReplacementURLs = nil
         pendingTranslationExport = nil
         reviewReport = nil
         fullReviewState = nil
@@ -1016,10 +1271,16 @@ final class AppViewModel: ObservableObject {
     }
 
     private func makeAppleIntelligenceContext(for issue: OCRReviewIssue) -> AppleIntelligenceReviewContext {
-        guard let results = pendingExportPayload?.results ?? reviewReport.map({ _ in pendingExportPayload?.results }).flatMap({ $0 }),
-              let result = results.first(where: { $0.sourcePath == issue.sourcePath && $0.pageNumber == issue.pageNumber }),
+        // Use the text as currently edited, so fixes on neighbouring lines inform the suggestion.
+        let pageID = FullDocumentReviewState.pageID(sourcePath: issue.sourcePath, pageNumber: issue.pageNumber)
+        let pageLines: [String]? = fullReviewState?.pages.first(where: { $0.id == pageID })?.lines.map(\.editedText)
+            ?? pendingExportPayload?.results
+                .first(where: { $0.sourcePath == issue.sourcePath && $0.pageNumber == issue.pageNumber })?
+                .lines.map(\.text)
+
+        guard let lines = pageLines,
               issue.lineIndex > 0,
-              issue.lineIndex <= result.lines.count
+              issue.lineIndex <= lines.count
         else {
             return AppleIntelligenceReviewContext(
                 previousLine: nil,
@@ -1029,13 +1290,11 @@ final class AppViewModel: ObservableObject {
         }
 
         let index = issue.lineIndex - 1
-        let previousLine = index > 0 ? result.lines[index - 1].text : nil
-        let nextLine = index + 1 < result.lines.count ? result.lines[index + 1].text : nil
+        let previousLine = index > 0 ? lines[index - 1] : nil
+        let nextLine = index + 1 < lines.count ? lines[index + 1] : nil
         let excerptStart = max(0, index - 2)
-        let excerptEnd = min(result.lines.count - 1, index + 2)
-        let excerpt = result.lines[excerptStart...excerptEnd]
-            .map(\.text)
-            .joined(separator: "\n")
+        let excerptEnd = min(lines.count - 1, index + 2)
+        let excerpt = lines[excerptStart...excerptEnd].joined(separator: "\n")
 
         return AppleIntelligenceReviewContext(
             previousLine: previousLine,
@@ -1081,8 +1340,12 @@ final class AppViewModel: ObservableObject {
         baseName: String,
         outputDirectory: URL
     ) throws -> [URL] {
-        try artifacts.map { artifact in
-            let fileURL = outputDirectory.appendingPathComponent("\(baseName)_\(artifact.suffix).\(artifact.fileExtension)")
+        // Pick one free name for the whole set, so a second run never overwrites an earlier
+        // export and all files from the same run keep the same base name.
+        let uniqueBaseName = availableBaseName(baseName, for: artifacts, in: outputDirectory)
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        return try artifacts.map { artifact in
+            let fileURL = outputDirectory.appendingPathComponent("\(uniqueBaseName)_\(artifact.suffix).\(artifact.fileExtension)")
             do {
                 switch artifact.content {
                 case let .text(text):
@@ -1095,6 +1358,30 @@ final class AppViewModel: ObservableObject {
                 throw AppleVisionError.writeFailed(fileURL.path)
             }
         }
+    }
+
+    nonisolated private static func availableBaseName(
+        _ baseName: String,
+        for artifacts: [PendingExportArtifact],
+        in outputDirectory: URL
+    ) -> String {
+        let fileManager = FileManager.default
+        func isFree(_ candidate: String) -> Bool {
+            artifacts.allSatisfy { artifact in
+                let path = outputDirectory
+                    .appendingPathComponent("\(candidate)_\(artifact.suffix).\(artifact.fileExtension)")
+                    .path
+                return !fileManager.fileExists(atPath: path)
+            }
+        }
+
+        if isFree(baseName) {
+            return baseName
+        }
+        for counter in 2 ... 999 where isFree("\(baseName) \(counter)") {
+            return "\(baseName) \(counter)"
+        }
+        return "\(baseName) \(timestamp())"
     }
 
     nonisolated private static func renderReviewedPlainText(from results: [OCRResult]) -> String {
@@ -1189,6 +1476,7 @@ final class AppViewModel: ObservableObject {
         payload: PendingExportPayload,
         translationErrorMessage: String?
     ) {
+        isExportInFlight = false
         do {
             let writtenFiles = try Self.writeArtifacts(
                 artifacts,
@@ -1196,8 +1484,11 @@ final class AppViewModel: ObservableObject {
                 outputDirectory: payload.outputDirectory
             )
             generatedFiles = writtenFiles
+            lastExportedPlainText = pendingExportedPlainText
+            pendingExportedPlainText = nil
             pendingExportPayload = nil
             pendingTranslationExport = nil
+            reviewReport = nil
             fullReviewState = nil
             reviewMode = nil
             appleIntelligenceSuggestions = [:]
@@ -1213,6 +1504,9 @@ final class AppViewModel: ObservableObject {
             } else {
                 statusDetail = "Saved \(writtenFiles.count) file(s) to \(payload.outputDirectory.path)."
             }
+            if !skippedFiles.isEmpty {
+                statusDetail += " \(skippedFiles.count) file(s) could not be read and were skipped."
+            }
         } catch {
             pendingTranslationExport = nil
             self.translationErrorMessage = translationErrorMessage
@@ -1221,6 +1515,30 @@ final class AppViewModel: ObservableObject {
             statusMessage = error.localizedDescription
             statusDetail = "Export stopped before completion."
         }
+    }
+}
+
+struct SkippedInputFile: Identifiable, Sendable, Equatable {
+    let url: URL
+    let reason: String
+
+    var id: String { url.path }
+}
+
+private final class SkippedFileAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [SkippedInputFile] = []
+
+    var files: [SkippedInputFile] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func append(_ file: SkippedInputFile) {
+        lock.lock()
+        storage.append(file)
+        lock.unlock()
     }
 }
 

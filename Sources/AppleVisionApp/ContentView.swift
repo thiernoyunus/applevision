@@ -18,7 +18,8 @@ struct ContentView: View {
         if message.contains("completed") || message.contains("saved") {
             return .success
         }
-        if message.contains("unable") || message.contains("failed") || message.contains("error") {
+        if message.contains("unable") || message.contains("failed") || message.contains("error")
+            || message.contains("could not") || message.contains("not found") || message.contains("unsupported") {
             return .error
         }
         if !viewModel.droppedURLs.isEmpty {
@@ -56,6 +57,23 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.18), value: viewModel.generatedFiles)
         .task {
             await viewModel.refreshTranslationAvailability()
+        }
+        .confirmationDialog(
+            "Discard your review edits?",
+            isPresented: Binding(
+                get: { viewModel.pendingReplacementURLs != nil },
+                set: { if !$0 { viewModel.cancelReplacingReview() } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Discard Edits and Use New Files", role: .destructive) {
+                viewModel.confirmReplacingReview()
+            }
+            Button("Keep Reviewing", role: .cancel) {
+                viewModel.cancelReplacingReview()
+            }
+        } message: {
+            Text("You've changed \(viewModel.editedLineCount) line(s) that haven't been exported yet. Export first if you want to keep them.")
         }
         .onChange(of: viewModel.translationTarget) { _ in
             Task {
@@ -212,6 +230,10 @@ struct ContentView: View {
                         .toggleStyle(.switch)
                     }
 
+                    sidebarSection(title: "Translation", footnote: "Optionally save a translated copy alongside the Arabic text.") {
+                        translationOptionsPanel
+                    }
+
                     outputFolderSection
                 }
                 .padding(18)
@@ -319,7 +341,21 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            .keyboardShortcut(.return, modifiers: .command)
             .disabled(viewModel.isProcessing || viewModel.droppedURLs.isEmpty)
+            .help(viewModel.hasPendingExport ? "Export the reviewed files (⌘↩)" : "Read the text from the added files (⌘↩)")
+
+            if viewModel.canCancelProcessing {
+                Button(role: .cancel) {
+                    viewModel.cancelProcessing()
+                } label: {
+                    Text("Cancel")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .keyboardShortcut(.escape, modifiers: [])
+            }
 
             Button("Open Output Folder") {
                 viewModel.openOutputDirectory()
@@ -343,13 +379,11 @@ struct ContentView: View {
         ZStack {
             workspaceBackground
 
-            if viewModel.hasPendingExport,
-               let report = viewModel.reviewReport,
-               !report.issues.isEmpty {
+            if viewModel.hasPendingExport, viewModel.hasFullReview {
                 Group {
-                    if viewModel.isFullReviewActive {
+                    if viewModel.isFullReviewActive || !viewModel.hasCheckpointIssues {
                         fullReviewWorkspace
-                    } else {
+                    } else if let report = viewModel.reviewReport {
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(spacing: 22) {
                                 checkpointReviewPanel(report)
@@ -364,8 +398,14 @@ struct ContentView: View {
                     VStack(spacing: 22) {
                         dropZone
 
+                        if !viewModel.skippedFiles.isEmpty {
+                            skippedFilesPanel
+                        }
+
                         if !viewModel.generatedFiles.isEmpty {
                             generatedFilesPanel
+                        } else if !viewModel.droppedURLs.isEmpty, !viewModel.isProcessing {
+                            inputListPanel
                         }
                     }
                     .padding(28)
@@ -431,6 +471,24 @@ struct ContentView: View {
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
             }
+
+            if !viewModel.isProcessing {
+                HStack(spacing: 10) {
+                    Button(viewModel.droppedURLs.isEmpty ? "Choose Files…" : "Add More…") {
+                        viewModel.chooseInputFiles()
+                    }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut("o", modifiers: .command)
+                    .help("Choose images, PDFs, or folders (⌘O)")
+
+                    if !viewModel.droppedURLs.isEmpty {
+                        Button("Clear") {
+                            viewModel.clearInputs()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
         }
         .frame(maxWidth: 720)
         .frame(height: 390)
@@ -456,6 +514,92 @@ struct ContentView: View {
         }
     }
 
+    private var inputListPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Files to Read")
+                    .font(.headline)
+                Spacer()
+                Text("\(viewModel.droppedURLs.count)")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(viewModel.droppedURLs, id: \.path) { url in
+                HStack(spacing: 10) {
+                    Image(systemName: inputSymbol(for: url))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18)
+                    Text(url.lastPathComponent)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button {
+                        viewModel.removeInput(url)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove from the list")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: 720)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(.thinMaterial.opacity(0.7))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                )
+        )
+    }
+
+    private func inputSymbol(for url: URL) -> String {
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            return "folder"
+        }
+        return url.pathExtension.lowercased() == "pdf" ? "doc.richtext" : "photo"
+    }
+
+    private var skippedFilesPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("\(viewModel.skippedFiles.count) file(s) could not be read and were skipped", systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color.orange.opacity(0.95))
+
+            ForEach(viewModel.skippedFiles) { file in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(file.url.lastPathComponent)
+                        .font(.callout.weight(.medium))
+                    Text(file.reason)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: 720, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color.orange.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.25), lineWidth: 1)
+                )
+        )
+    }
+
     private var processingSubtitle: String {
         if let label = viewModel.currentProcessingLabel {
             return label
@@ -478,10 +622,22 @@ struct ContentView: View {
             HStack {
                 Text("Generated Files")
                     .font(.headline)
-                Spacer()
                 Text("\(viewModel.generatedFiles.count)")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
+                Spacer()
+                if viewModel.lastExportedPlainText != nil {
+                    Button("Copy Text") {
+                        viewModel.copyExportedText()
+                    }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut("c", modifiers: [.command, .shift])
+                    .help("Copy the exported text to the clipboard (⇧⌘C)")
+                }
+                Button("Show in Finder") {
+                    viewModel.openOutputDirectory()
+                }
+                .buttonStyle(.bordered)
             }
 
             VStack(spacing: 10) {
@@ -529,10 +685,30 @@ struct ContentView: View {
                     .background(Color.white.opacity(0.05))
                     .clipShape(Capsule())
             }
+
+            Button {
+                viewModel.openGeneratedFile(fileURL)
+            } label: {
+                Image(systemName: "arrow.up.forward.app")
+            }
+            .buttonStyle(.borderless)
+            .help("Open")
+
+            Button {
+                viewModel.revealGeneratedFile(fileURL)
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help("Show in Finder")
         }
         .padding(12)
         .background(Color.white.opacity(0.04))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            viewModel.openGeneratedFile(fileURL)
+        }
     }
 
     private func generatedFileTag(for fileURL: URL) -> String? {
@@ -605,10 +781,18 @@ struct ContentView: View {
                         }
 
                         HStack(spacing: 8) {
+                            Button("Discard", role: .destructive) {
+                                viewModel.discardReview()
+                            }
+                            .buttonStyle(.bordered)
+                            .help("Throw away this review without saving")
+                    .disabled(viewModel.isProcessing)
+
                             Button("Export Now") {
                                 viewModel.exportPendingOutputs()
                             }
                             .buttonStyle(.bordered)
+                            .disabled(viewModel.isProcessing)
 
                             Button("Continue To Full Review") {
                                 viewModel.openFullReview()
@@ -688,15 +872,26 @@ struct ContentView: View {
             Spacer()
 
             HStack(spacing: 10) {
-                Button("Back To Checkpoint") {
-                    viewModel.returnToCheckpointReview()
+                if viewModel.hasCheckpointIssues {
+                    Button("Back To Checkpoint") {
+                        viewModel.returnToCheckpointReview()
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button("Discard", role: .destructive) {
+                        viewModel.discardReview()
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Throw away this review without saving")
+                    .disabled(viewModel.isProcessing)
                 }
-                .buttonStyle(.bordered)
 
                 Button("Previous") {
                     viewModel.goToPreviousReviewPage()
                 }
                 .buttonStyle(.bordered)
+                .keyboardShortcut("[", modifiers: .command)
+                .help("Previous page (⌘[)")
                 .disabled(!viewModel.canGoToPreviousReviewPage)
 
                 Text("Page \(fullReviewState.selectedPageIndex + 1) of \(fullReviewState.pages.count)")
@@ -719,6 +914,8 @@ struct ContentView: View {
                     viewModel.goToNextReviewPage()
                 }
                 .buttonStyle(.bordered)
+                .keyboardShortcut("]", modifiers: .command)
+                .help("Next page (⌘])")
                 .disabled(!viewModel.canGoToNextReviewPage)
 
                 Button("Reveal Source") {
@@ -730,6 +927,7 @@ struct ContentView: View {
                     viewModel.exportPendingOutputs()
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isProcessing)
             }
         }
         .padding(.horizontal, 28)
@@ -884,20 +1082,16 @@ struct ContentView: View {
             .background(Color.white.opacity(0.03))
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            checkpointTranslationPanel
         }
     }
 
-    private var checkpointTranslationPanel: some View {
+    private var translationOptionsPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Export Options")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Toggle("", isOn: $viewModel.translateReviewedDocument)
-                    .labelsHidden()
-                    .disabled(viewModel.isProcessing)
+            Toggle(isOn: $viewModel.translateReviewedDocument) {
+                Text("Translate on Export")
             }
+            .toggleStyle(.switch)
+            .disabled(viewModel.isProcessing)
 
             HStack {
                 Text("Provider")

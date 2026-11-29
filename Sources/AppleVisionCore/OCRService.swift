@@ -24,32 +24,69 @@ public struct OCRService {
     }
 
     public func process(urls: [URL], progress: (@Sendable (OCRProgressUpdate) -> Void)?) throws -> [OCRResult] {
+        try process(urls: urls, progress: progress, onFailure: nil)
+    }
+
+    /// Processes every URL in order.
+    ///
+    /// When `onFailure` is provided, a file that cannot be read is reported through it and
+    /// skipped so the rest of the batch still completes. Without it, the first failure stops
+    /// the whole batch (the original behavior the CLI relies on).
+    ///
+    /// The work checks for task cancellation between pages and throws `CancellationError`
+    /// when the surrounding task is cancelled.
+    public func process(
+        urls: [URL],
+        progress: (@Sendable (OCRProgressUpdate) -> Void)?,
+        onFailure: ((URL, Error) -> Void)?
+    ) throws -> [OCRResult] {
         var results: [OCRResult] = []
-        let totalUnitCount = try totalUnitCount(for: urls)
+        let pageCounts = try pageCounts(for: urls, tolerateFailures: onFailure != nil)
+        let totalUnitCount = max(pageCounts.reduce(0, +), 1)
         var completedUnitCount = 0
 
         results.reserveCapacity(max(totalUnitCount, urls.count))
 
-        for url in urls {
-            try autoreleasepool {
-                if url.pathExtension.lowercased() == "pdf" {
-                    results.append(contentsOf: try processPDF(
-                        at: url,
-                        totalUnitCount: totalUnitCount,
-                        completedUnitCount: &completedUnitCount,
-                        progress: progress
-                    ))
-                } else {
-                    let result = try processImage(at: url)
-                    results.append(result)
-                    completedUnitCount += 1
-                    progress?(OCRProgressUpdate(
-                        completedUnitCount: completedUnitCount,
-                        totalUnitCount: totalUnitCount,
-                        sourcePath: url.path,
-                        pageNumber: nil
-                    ))
+        for (index, url) in urls.enumerated() {
+            try Task.checkCancellation()
+            let completedBeforeFile = completedUnitCount
+
+            do {
+                try autoreleasepool {
+                    if url.pathExtension.lowercased() == "pdf" {
+                        results.append(contentsOf: try processPDF(
+                            at: url,
+                            totalUnitCount: totalUnitCount,
+                            completedUnitCount: &completedUnitCount,
+                            progress: progress
+                        ))
+                    } else {
+                        let result = try processImage(at: url)
+                        results.append(result)
+                        completedUnitCount += 1
+                        progress?(OCRProgressUpdate(
+                            completedUnitCount: completedUnitCount,
+                            totalUnitCount: totalUnitCount,
+                            sourcePath: url.path,
+                            pageNumber: nil
+                        ))
+                    }
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                guard let onFailure else {
+                    throw error
+                }
+                onFailure(url, error)
+                // Keep the progress bar honest: count the skipped file's pages as done.
+                completedUnitCount = completedBeforeFile + pageCounts[index]
+                progress?(OCRProgressUpdate(
+                    completedUnitCount: completedUnitCount,
+                    totalUnitCount: totalUnitCount,
+                    sourcePath: url.path,
+                    pageNumber: nil
+                ))
             }
         }
 
@@ -91,6 +128,7 @@ public struct OCRService {
         var pageResults: [OCRResult] = []
 
         for pageIndex in 0 ..< document.pageCount {
+            try Task.checkCancellation()
             guard let page = document.page(at: pageIndex) else {
                 throw AppleVisionError.unableToRenderPDFPage(url.path, pageIndex + 1)
             }
@@ -308,21 +346,19 @@ public struct OCRService {
         page.bounds(for: preferredPDFDisplayBox(for: page)).standardized.integral
     }
 
-    private func totalUnitCount(for urls: [URL]) throws -> Int {
-        var total = 0
-
-        for url in urls {
-            if url.pathExtension.lowercased() == "pdf" {
-                guard let document = PDFDocument(url: url) else {
-                    throw AppleVisionError.unableToLoadPDF(url.path)
-                }
-                total += max(document.pageCount, 1)
-            } else {
-                total += 1
+    private func pageCounts(for urls: [URL], tolerateFailures: Bool) throws -> [Int] {
+        try urls.map { url in
+            guard url.pathExtension.lowercased() == "pdf" else {
+                return 1
             }
+            guard let document = PDFDocument(url: url) else {
+                if tolerateFailures {
+                    return 1
+                }
+                throw AppleVisionError.unableToLoadPDF(url.path)
+            }
+            return max(document.pageCount, 1)
         }
-
-        return max(total, 1)
     }
 }
 
