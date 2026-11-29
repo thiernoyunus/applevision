@@ -31,12 +31,15 @@ public enum SearchablePDFRenderer {
         var pdfCanvasBoundsCache: [String: CGRect] = [:]
 
         for result in results {
-            let sourcePage = try loadSourcePage(
-                for: result,
-                documentCache: &documentCache,
-                pdfCanvasBoundsCache: &pdfCanvasBoundsCache
-            )
-            renderPage(result: result, sourcePage: sourcePage, in: context)
+            // Drain each page's 2x background bitmap before moving to the next one.
+            try autoreleasepool {
+                let sourcePage = try loadSourcePage(
+                    for: result,
+                    documentCache: &documentCache,
+                    pdfCanvasBoundsCache: &pdfCanvasBoundsCache
+                )
+                renderPage(result: result, sourcePage: sourcePage, in: context)
+            }
         }
 
         context.closePDF()
@@ -349,6 +352,15 @@ public enum SearchablePDFRenderer {
     }
 
     private static func preferredArabicFont(fontSize: CGFloat) -> CTFont? {
+        guard let name = installedArabicFontName else {
+            return nil
+        }
+        return CTFontCreateWithName(name as CFString, fontSize, nil)
+    }
+
+    /// Resolved once. This used to probe up to six font names for every word drawn into the
+    /// searchable PDF, which dominated export time on Arabic documents.
+    private static let installedArabicFontName: String? = {
         let candidates = [
             "DecoTypeNaskh",
             "AlBayan",
@@ -359,15 +371,15 @@ public enum SearchablePDFRenderer {
         ]
 
         for name in candidates {
-            let font = CTFontCreateWithName(name as CFString, fontSize, nil)
+            let font = CTFontCreateWithName(name as CFString, 12, nil)
             let postScriptName = CTFontCopyPostScriptName(font) as String
             if postScriptName.caseInsensitiveCompare(name) == .orderedSame {
-                return font
+                return name
             }
         }
 
         return nil
-    }
+    }()
 
     private static func preferredLanguageCode(for text: String, isRightToLeft: Bool) -> String? {
         if containsArabicScript(text) {
