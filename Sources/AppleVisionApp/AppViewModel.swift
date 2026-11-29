@@ -56,6 +56,7 @@ final class AppViewModel: ObservableObject {
     /// async results from an older job (OCR, AI suggestions, translation) can't overwrite the new one.
     private var jobGeneration = 0
     private var pendingTranslationExport: PendingTranslationExport?
+    private var didLoadStoredOpenAIAPIKey = false
     private let defaults = UserDefaults.standard
 
     var hasPendingExport: Bool {
@@ -146,9 +147,8 @@ final class AppViewModel: ObservableObject {
         self.outputDirectory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory())
         restoreTranslationPreferences()
-        if let storedKey = try? OpenAIKeychainStore().loadAPIKey() {
-            self.openAIAPIKey = storedKey
-        }
+        // The saved OpenAI key is loaded lazily (see loadStoredOpenAIAPIKeyIfNeeded). Reading the
+        // Keychain here blocked launch on a Keychain permission prompt before the window appeared.
         Task {
             await refreshTranslationAvailability()
         }
@@ -373,7 +373,21 @@ final class AppViewModel: ObservableObject {
     }
 
     func exportPendingOutputs() {
-        guard let payload = pendingExportPayload, !isProcessing else {
+        guard pendingExportPayload != nil, !isProcessing else {
+            return
+        }
+
+        if translateReviewedDocument, translationProvider == .openAI, !didLoadStoredOpenAIAPIKey {
+            isProcessing = true
+            Task {
+                await refreshTranslationAvailability(loadingStoredKey: true)
+                isProcessing = false
+                exportPendingOutputs()
+            }
+            return
+        }
+
+        guard let payload = pendingExportPayload else {
             return
         }
         let translateReviewedDocument = translateReviewedDocument
@@ -497,14 +511,35 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func refreshTranslationAvailability() async {
+    /// Reads the saved key the first time OpenAI is actually used. The Keychain read runs off the
+    /// main thread so a permission prompt never freezes the window.
+    func loadStoredOpenAIAPIKeyIfNeeded() async {
+        guard !didLoadStoredOpenAIAPIKey else {
+            return
+        }
+        didLoadStoredOpenAIAPIKey = true
+        let storedKey = await Task.detached(priority: .userInitiated) {
+            try? OpenAIKeychainStore().loadAPIKey()
+        }.value
+        if let storedKey, openAIAPIKey.isEmpty {
+            openAIAPIKey = storedKey
+        }
+    }
+
+    func refreshTranslationAvailability(loadingStoredKey: Bool = false) async {
+        if loadingStoredKey, translationProvider == .openAI {
+            await loadStoredOpenAIAPIKeyIfNeeded()
+        }
+
         switch translationProvider {
         case .apple:
             translationAvailability = AppleIntelligenceTranslationService.defaultAvailability()
             translationAvailability = await AppleIntelligenceTranslationService.shared.availability(for: translationTarget)
         case .openAI:
             let normalizedKey = openAIAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if normalizedKey.isEmpty {
+            if normalizedKey.isEmpty, !didLoadStoredOpenAIAPIKey {
+                translationAvailability = .available("OpenAI translation will use your saved API key. Add one below if you haven't yet.")
+            } else if normalizedKey.isEmpty {
                 translationAvailability = .unavailable("Add an OpenAI API key to enable cloud translation.")
             } else {
                 translationAvailability = .available("OpenAI translation is ready using your saved API key.")
@@ -513,6 +548,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func saveOpenAIAPIKey() {
+        didLoadStoredOpenAIAPIKey = true
         let normalizedKey = openAIAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             if normalizedKey.isEmpty {
@@ -533,6 +569,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func clearOpenAIAPIKey() {
+        didLoadStoredOpenAIAPIKey = true
         do {
             try OpenAIKeychainStore().deleteAPIKey()
             openAIAPIKey = ""

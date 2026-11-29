@@ -64,7 +64,7 @@ struct ContentView: View {
         }
         .onChange(of: viewModel.translationProvider) { _ in
             Task {
-                await viewModel.refreshTranslationAvailability()
+                await viewModel.refreshTranslationAvailability(loadingStoredKey: true)
             }
         }
     }
