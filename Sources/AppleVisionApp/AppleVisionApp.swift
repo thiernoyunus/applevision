@@ -17,7 +17,7 @@ struct AppleVisionDesktopApp: App {
         WindowGroup("AppleVision OCR") {
             ContentView()
         }
-        .defaultSize(width: 756, height: 560)
+        .defaultSize(width: 1200, height: 780)
         .windowResizability(.automatic)
     }
 }
