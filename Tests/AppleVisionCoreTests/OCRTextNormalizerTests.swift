@@ -73,6 +73,11 @@ final class EmbeddedPDFTextQualityTests: XCTestCase {
         XCTAssertTrue(EmbeddedPDFTextQuality.isUsable("Le café était très éloigné de la gare, hélas."))
     }
 
+    func testNumberHeavyTextIsUsable() {
+        XCTAssertTrue(EmbeddedPDFTextQuality.isUsable("1234567890 1234567890 1234567890"))
+        XCTAssertTrue(EmbeddedPDFTextQuality.isUsable("رقم ١٢٣٤٥٦٧٨٩٠ ١٢٣٤٥٦٧٨٩٠ ١٢٣٤٥٦٧٨٩٠"))
+    }
+
     func testVisualOrderPresentationFormsAreNotUsable() {
         let text = String(repeating: "\u{FEE1}\u{FE8E}\u{FEE0}\u{FEB3} ", count: 4)
         XCTAssertFalse(EmbeddedPDFTextQuality.isUsable(text))

@@ -177,7 +177,9 @@ public enum EmbeddedPDFTextQuality {
             if value == 0xFFFD || (0xE000 ... 0xF8FF).contains(value) || value < 0x20 {
                 broken += 1
             }
-            if CharacterSet.letters.contains(scalar) {
+            if CharacterSet.decimalDigits.contains(scalar) {
+                letters += 1 // digits are real content too (tables, statements, page numbers)
+            } else if CharacterSet.letters.contains(scalar) {
                 letters += 1
                 if (0x00C0 ... 0x00FF).contains(value) {
                     latin1Letters += 1
@@ -196,7 +198,7 @@ public enum EmbeddedPDFTextQuality {
             return false
         }
 
-        if scalars.count >= 20, Double(letters) / total < 0.3 {
+        if scalars.count >= 20, Double(letters) / total < 0.3 { // mostly symbols
             return false
         }
 
