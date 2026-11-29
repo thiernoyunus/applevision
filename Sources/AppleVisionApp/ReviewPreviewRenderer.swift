@@ -31,7 +31,12 @@ enum ReviewPreviewRenderer {
     }
 
     static func pageCGImage(sourcePath: String, pageNumber: Int?) -> CGImage? {
-        let cacheKey = "\(sourcePath)#\(pageNumber ?? 0)" as NSString
+        // Include the file's modification date and size so an edited or replaced source
+        // is re-decoded instead of showing the previous job's bitmap.
+        let attributes = try? FileManager.default.attributesOfItem(atPath: sourcePath)
+        let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        let cacheKey = "\(sourcePath)#\(pageNumber ?? 0)#\(modified)#\(size)" as NSString
         if let cachedImage = sourceImageCache.object(forKey: cacheKey) {
             return cachedImage
         }
