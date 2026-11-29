@@ -20,6 +20,9 @@ struct CLIConfiguration {
         var recognitionLanguages: [String] = []
         var usesLanguageCorrection = true
         var pdfTextMode: PDFTextMode = .preferEmbeddedText
+        var pdfRenderScale = 3.0
+        var refinesLowConfidenceLines = true
+        var normalizesText = true
 
         while let argument = remainingArguments.first {
             remainingArguments.removeFirst()
@@ -74,6 +77,16 @@ struct CLIConfiguration {
                 usesLanguageCorrection = false
             case "--pdf-ocr-only":
                 pdfTextMode = .ocrOnly
+            case "--render-scale":
+                guard let value = remainingArguments.first, let scale = Double(value), scale >= 1, scale <= 8 else {
+                    throw AppleVisionError.invalidArguments("--render-scale needs a number from 1 to 8.")
+                }
+                remainingArguments.removeFirst()
+                pdfRenderScale = scale
+            case "--no-refine":
+                refinesLowConfidenceLines = false
+            case "--no-normalize":
+                normalizesText = false
             default:
                 if argument.hasPrefix("-") {
                     throw AppleVisionError.invalidArguments("Unknown option '\(argument)'.")
@@ -95,7 +108,10 @@ struct CLIConfiguration {
             recognitionLevel: recognitionLevel,
             recognitionLanguages: recognitionLanguages,
             usesLanguageCorrection: usesLanguageCorrection,
-            pdfTextMode: pdfTextMode
+            pdfTextMode: pdfTextMode,
+            pdfRenderScale: pdfRenderScale,
+            refinesLowConfidenceLines: refinesLowConfidenceLines,
+            normalizesText: normalizesText
         )
     }
 
@@ -117,6 +133,9 @@ struct CLIConfiguration {
           --languages <a,b,c>      Add multiple recognition languages
           --no-language-correction Disable language correction
           --pdf-ocr-only           Render PDF pages to images and OCR them
+          --render-scale <1-8>     PDF rasterization scale for OCR (default: 3 ≈ 216 DPI)
+          --no-refine              Skip the second OCR pass on low-confidence lines
+          --no-normalize           Keep Vision's raw text (no Arabic/spacing cleanup)
       -h, --help                   Show this help text
 
     Supported input types:

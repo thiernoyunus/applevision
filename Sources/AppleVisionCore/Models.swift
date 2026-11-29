@@ -75,19 +75,41 @@ public struct OCRRequestOptions: Sendable {
     public let recognitionLanguages: [String]
     public let usesLanguageCorrection: Bool
     public let pdfTextMode: PDFTextMode
+    /// How much larger than 72 DPI PDF pages are rasterized before OCR (3.0 ≈ 216 DPI).
+    /// Small Arabic text and harakat need more pixels than the on-screen preview does.
+    public let pdfRenderScale: Double
+    /// Re-runs OCR on an enhanced, upscaled crop of lines whose confidence is below
+    /// `lowConfidenceThreshold`, and keeps the second reading only when it is more confident.
+    public let refinesLowConfidenceLines: Bool
+    public let lowConfidenceThreshold: Float
+    /// Cleans recognized and embedded text (presentation forms, tatweel, stray bidi marks,
+    /// Arabic punctuation, spacing). See `OCRTextNormalizer`.
+    public let normalizesText: Bool
+    /// Ignore text smaller than this fraction of the image height (0 = Vision default).
+    public let minimumTextHeight: Float
 
     public init(
         recursive: Bool = false,
         recognitionLevel: VNRequestTextRecognitionLevel = .accurate,
         recognitionLanguages: [String] = [],
         usesLanguageCorrection: Bool = true,
-        pdfTextMode: PDFTextMode = .preferEmbeddedText
+        pdfTextMode: PDFTextMode = .preferEmbeddedText,
+        pdfRenderScale: Double = 3.0,
+        refinesLowConfidenceLines: Bool = true,
+        lowConfidenceThreshold: Float = 0.8,
+        normalizesText: Bool = true,
+        minimumTextHeight: Float = 0
     ) {
         self.recursive = recursive
         self.recognitionLevel = recognitionLevel
         self.recognitionLanguages = recognitionLanguages
         self.usesLanguageCorrection = usesLanguageCorrection
         self.pdfTextMode = pdfTextMode
+        self.pdfRenderScale = pdfRenderScale
+        self.refinesLowConfidenceLines = refinesLowConfidenceLines
+        self.lowConfidenceThreshold = lowConfidenceThreshold
+        self.normalizesText = normalizesText
+        self.minimumTextHeight = minimumTextHeight
     }
 
     public static let arabicDefault = OCRRequestOptions(
