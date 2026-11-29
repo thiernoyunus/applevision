@@ -52,6 +52,9 @@ final class AppViewModel: ObservableObject {
     @Published var estimatedTimeRemaining: String?
 
     private var pendingExportPayload: PendingExportPayload?
+    /// Bumped whenever the current job is discarded (new drop, new run, finished export) so late
+    /// async results from an older job (OCR, AI suggestions, translation) can't overwrite the new one.
+    private var jobGeneration = 0
     private var pendingTranslationExport: PendingTranslationExport?
     private let defaults = UserDefaults.standard
 
@@ -152,6 +155,12 @@ final class AppViewModel: ObservableObject {
     }
 
     func handleDrop(providers: [NSItemProvider]) -> Bool {
+        // Dropping new files mid-run used to wipe the review state while the old OCR job kept
+        // running, and that job's results then landed on top of the new selection.
+        guard !isProcessing else {
+            return false
+        }
+
         let dispatchGroup = DispatchGroup()
         let accumulator = URLAccumulator()
 
@@ -170,6 +179,9 @@ final class AppViewModel: ObservableObject {
         }
 
         dispatchGroup.notify(queue: .main) {
+            guard !self.isProcessing else {
+                return
+            }
             self.resetReviewState()
             self.droppedURLs = accumulator.urls.sorted(by: InputOrdering.isNaturalPageBefore)
             if self.droppedURLs.isEmpty {
@@ -231,12 +243,18 @@ final class AppViewModel: ObservableObject {
             return
         }
 
+        guard !isProcessing else {
+            return
+        }
+
         guard !droppedURLs.isEmpty else {
             statusMessage = "No Files Selected"
             statusDetail = "Drop files or folders first."
             return
         }
 
+        jobGeneration += 1
+        let generation = jobGeneration
         isProcessing = true
         generatedFiles = []
         reviewReport = nil
@@ -277,6 +295,7 @@ final class AppViewModel: ObservableObject {
                 )
                 let results = try OCRService(options: requestOptions).process(urls: resolvedURLs) { update in
                     Task { @MainActor in
+                        guard self.jobGeneration == generation else { return }
                         self.applyProgress(update, startedAt: startedAt)
                     }
                 }
@@ -294,6 +313,7 @@ final class AppViewModel: ObservableObject {
                     )
 
                     await MainActor.run {
+                        guard self.jobGeneration == generation else { return }
                         self.pendingExportPayload = payload
                         self.reviewReport = reviewReport
                         self.fullReviewState = Self.makeFullReviewState(results: results, issues: reviewReport.issues)
@@ -327,6 +347,7 @@ final class AppViewModel: ObservableObject {
                     )
 
                     await MainActor.run {
+                        guard self.jobGeneration == generation else { return }
                         self.generatedFiles = writtenFiles
                         self.reviewReport = reviewReport.issues.isEmpty ? nil : reviewReport
                         self.progressValue = 1
@@ -340,6 +361,7 @@ final class AppViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    guard self.jobGeneration == generation else { return }
                     self.statusMessage = error.localizedDescription
                     self.statusDetail = "Processing stopped before completion."
                     self.currentProcessingLabel = nil
@@ -351,7 +373,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func exportPendingOutputs() {
-        guard let payload = pendingExportPayload else {
+        guard let payload = pendingExportPayload, !isProcessing else {
             return
         }
         let translateReviewedDocument = translateReviewedDocument
@@ -359,6 +381,7 @@ final class AppViewModel: ObservableObject {
         let translationTarget = translationTarget
         let openAITranslationModel = openAITranslationModel
         let openAIAPIKey = openAIAPIKey
+        let generation = jobGeneration
 
         isProcessing = true
         isTranslatingReviewedDocument = false
@@ -366,29 +389,45 @@ final class AppViewModel: ObservableObject {
         statusMessage = "Exporting Files"
         statusDetail = "Writing reviewed export output to disk."
 
-        let reviewedResults = Self.makeReviewedResults(
-            from: fullReviewState,
-            fallback: payload.results
-        )
-        let artifacts: [PendingExportArtifact]
-        do {
-            artifacts = try Self.makeExportArtifacts(
-                from: reviewedResults,
-                outputMode: payload.outputMode,
-                exportChoice: payload.exportChoice
-            )
-        } catch {
-            pendingTranslationExport = nil
-            isTranslatingReviewedDocument = false
-            isProcessing = false
-            statusMessage = error.localizedDescription
-            statusDetail = "Unable to assemble export artifacts."
-            return
-        }
+        let fullReviewState = fullReviewState
 
-        if translateReviewedDocument {
-            if !canTranslateReviewedDocument {
-                completeReviewedExport(
+        Task {
+            // Building the searchable PDF re-rasterizes every page, so keep it off the main
+            // thread. Running it here used to freeze the window (spinning cursor) on long documents.
+            let prepared: (results: [OCRResult], artifacts: [PendingExportArtifact])
+            do {
+                prepared = try await Task.detached(priority: .userInitiated) {
+                    let reviewedResults = Self.makeReviewedResults(
+                        from: fullReviewState,
+                        fallback: payload.results
+                    )
+                    let artifacts = try Self.makeExportArtifacts(
+                        from: reviewedResults,
+                        outputMode: payload.outputMode,
+                        exportChoice: payload.exportChoice
+                    )
+                    return (reviewedResults, artifacts)
+                }.value
+            } catch {
+                guard jobGeneration == generation else { return }
+                pendingTranslationExport = nil
+                isTranslatingReviewedDocument = false
+                isProcessing = false
+                statusMessage = error.localizedDescription
+                statusDetail = "Unable to assemble export artifacts."
+                return
+            }
+
+            guard jobGeneration == generation else { return }
+            let artifacts = prepared.artifacts
+
+            guard translateReviewedDocument else {
+                await completeReviewedExport(using: artifacts, payload: payload, translationErrorMessage: nil)
+                return
+            }
+
+            guard canTranslateReviewedDocument else {
+                await completeReviewedExport(
                     using: artifacts,
                     payload: payload,
                     translationErrorMessage: translationAvailability.message
@@ -396,7 +435,7 @@ final class AppViewModel: ObservableObject {
                 return
             }
 
-            let reviewedPlainText = Self.renderReviewedPlainText(from: reviewedResults)
+            let reviewedPlainText = Self.renderReviewedPlainText(from: prepared.results)
 
             if translationProvider == .apple {
                 pendingTranslationExport = PendingTranslationExport(
@@ -414,31 +453,28 @@ final class AppViewModel: ObservableObject {
             isTranslatingReviewedDocument = true
             statusDetail = "Writing reviewed OCR output and requesting OpenAI translation."
 
-            Task {
-                do {
-                    let translatedText = try await OpenAITranslationService.shared.translateDocument(
-                        text: reviewedPlainText,
-                        to: translationTarget,
-                        apiKey: openAIAPIKey,
-                        model: openAITranslationModel
+            do {
+                let translatedText = try await OpenAITranslationService.shared.translateDocument(
+                    text: reviewedPlainText,
+                    to: translationTarget,
+                    apiKey: openAIAPIKey,
+                    model: openAITranslationModel
+                )
+                guard jobGeneration == generation else { return }
+                var translatedArtifacts = artifacts
+                translatedArtifacts.append(
+                    PendingExportArtifact(
+                        suffix: translationTarget.fileSuffix,
+                        fileExtension: "txt",
+                        content: .text(translatedText)
                     )
-                    var translatedArtifacts = artifacts
-                    translatedArtifacts.append(
-                        PendingExportArtifact(
-                            suffix: translationTarget.fileSuffix,
-                            fileExtension: "txt",
-                            content: .text(translatedText)
-                        )
-                    )
-                    completeReviewedExport(using: translatedArtifacts, payload: payload, translationErrorMessage: nil)
-                } catch {
-                    completeReviewedExport(using: artifacts, payload: payload, translationErrorMessage: error.localizedDescription)
-                }
+                )
+                await completeReviewedExport(using: translatedArtifacts, payload: payload, translationErrorMessage: nil)
+            } catch {
+                guard jobGeneration == generation else { return }
+                await completeReviewedExport(using: artifacts, payload: payload, translationErrorMessage: error.localizedDescription)
             }
-            return
         }
-
-        completeReviewedExport(using: artifacts, payload: payload, translationErrorMessage: nil)
     }
 
     private func applyProgress(_ update: OCRProgressUpdate, startedAt: ContinuousClock.Instant) {
@@ -550,7 +586,9 @@ final class AppViewModel: ObservableObject {
                 content: .text(translatedText)
             )
         )
-        completeReviewedExport(using: artifacts, payload: payload, translationErrorMessage: nil)
+        Task {
+            await completeReviewedExport(using: artifacts, payload: payload, translationErrorMessage: nil)
+        }
     }
 
     func failPendingTranslation(with error: Error) {
@@ -558,11 +596,14 @@ final class AppViewModel: ObservableObject {
             return
         }
 
-        completeReviewedExport(
-            using: pendingTranslationExport.artifacts,
-            payload: payload,
-            translationErrorMessage: error.localizedDescription
-        )
+        let artifacts = pendingTranslationExport.artifacts
+        Task {
+            await completeReviewedExport(
+                using: artifacts,
+                payload: payload,
+                translationErrorMessage: error.localizedDescription
+            )
+        }
     }
 
     nonisolated private static func makeBaseName(from urls: [URL]) -> String {
@@ -582,6 +623,10 @@ final class AppViewModel: ObservableObject {
 
     nonisolated private static func timestamp() -> String {
         let formatter = DateFormatter()
+        // Fixed locale and calendar so file names stay ASCII and Gregorian even when the Mac
+        // is set to Arabic digits or the Hijri calendar.
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         return formatter.string(from: Date())
     }
@@ -616,6 +661,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func resetReviewState() {
+        jobGeneration += 1
         pendingExportPayload = nil
         pendingTranslationExport = nil
         reviewReport = nil
@@ -698,12 +744,15 @@ final class AppViewModel: ObservableObject {
         }
 
         let issues = report.issues
+        let generation = jobGeneration
+        isGeneratingAppleIntelligenceForAllFlaggedLines = true
         Task {
-            isGeneratingAppleIntelligenceForAllFlaggedLines = true
-            defer { isGeneratingAppleIntelligenceForAllFlaggedLines = false }
-
             for issue in issues {
+                guard jobGeneration == generation else { return }
                 await requestAppleIntelligenceSuggestion(for: issue)
+            }
+            if jobGeneration == generation {
+                isGeneratingAppleIntelligenceForAllFlaggedLines = false
             }
         }
     }
@@ -997,6 +1046,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func requestAppleIntelligenceSuggestion(for issue: OCRReviewIssue) async {
+        let generation = jobGeneration
         appleIntelligenceLoadingIssueIDs.insert(issue.id)
         appleIntelligenceErrors.removeValue(forKey: issue.id)
 
@@ -1007,8 +1057,10 @@ final class AppViewModel: ObservableObject {
                 currentText: reviewText(for: issue),
                 context: context
             )
+            guard jobGeneration == generation else { return }
             appleIntelligenceSuggestions[issue.id] = suggestion
         } catch {
+            guard jobGeneration == generation else { return }
             appleIntelligenceErrors[issue.id] = error.localizedDescription
         }
 
@@ -1188,13 +1240,20 @@ final class AppViewModel: ObservableObject {
         using artifacts: [PendingExportArtifact],
         payload: PendingExportPayload,
         translationErrorMessage: String?
-    ) {
+    ) async {
+        let generation = jobGeneration
+        // Clear first so the Apple translation task can't deliver the same result twice.
+        pendingTranslationExport = nil
         do {
-            let writtenFiles = try Self.writeArtifacts(
-                artifacts,
-                baseName: payload.baseName,
-                outputDirectory: payload.outputDirectory
-            )
+            let writtenFiles = try await Task.detached(priority: .userInitiated) {
+                try Self.writeArtifacts(
+                    artifacts,
+                    baseName: payload.baseName,
+                    outputDirectory: payload.outputDirectory
+                )
+            }.value
+            guard jobGeneration == generation else { return }
+            jobGeneration += 1
             generatedFiles = writtenFiles
             pendingExportPayload = nil
             pendingTranslationExport = nil
@@ -1214,7 +1273,7 @@ final class AppViewModel: ObservableObject {
                 statusDetail = "Saved \(writtenFiles.count) file(s) to \(payload.outputDirectory.path)."
             }
         } catch {
-            pendingTranslationExport = nil
+            guard jobGeneration == generation else { return }
             self.translationErrorMessage = translationErrorMessage
             isTranslatingReviewedDocument = false
             isProcessing = false

@@ -619,7 +619,7 @@ struct ContentView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 12) {
+            LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(report.issues) { issue in
                     checkpointIssueRow(issue)
                 }
@@ -1565,7 +1565,14 @@ private struct ReviewPagePreview: View {
             showsCompactControls: false
         )
         .task(id: page.id) {
-            previewImage = ReviewPreviewRenderer.pageImage(sourcePath: page.sourcePath, pageNumber: page.pageNumber)
+            didLoad = false
+            let sourcePath = page.sourcePath
+            let pageNumber = page.pageNumber
+            let image = await ReviewPreviewRenderer.loadImage {
+                ReviewPreviewRenderer.pageCGImage(sourcePath: sourcePath, pageNumber: pageNumber)
+            }
+            guard !Task.isCancelled else { return }
+            previewImage = image
             didLoad = true
         }
     }
@@ -1592,7 +1599,12 @@ private struct ReviewLinePreview: View {
                 didLoad = true
                 return
             }
-            previewImage = ReviewPreviewRenderer.image(for: line)
+            didLoad = false
+            let image = await ReviewPreviewRenderer.loadImage {
+                ReviewPreviewRenderer.croppedCGImage(for: line)
+            }
+            guard !Task.isCancelled else { return }
+            previewImage = image
             didLoad = true
         }
     }
@@ -1630,7 +1642,11 @@ private struct CompactReviewLinePreview: View {
             showsCompactControls: true
         )
         .task(id: line.id) {
-            previewImage = ReviewPreviewRenderer.image(for: line)
+            let image = await ReviewPreviewRenderer.loadImage {
+                ReviewPreviewRenderer.croppedCGImage(for: line)
+            }
+            guard !Task.isCancelled else { return }
+            previewImage = image
             didLoad = true
         }
     }
@@ -1652,7 +1668,11 @@ private struct CheckpointIssuePreview: View {
             showsCompactControls: true
         )
         .task(id: issue.id) {
-            previewImage = ReviewPreviewRenderer.image(for: issue)
+            let image = await ReviewPreviewRenderer.loadImage {
+                ReviewPreviewRenderer.croppedCGImage(for: issue)
+            }
+            guard !Task.isCancelled else { return }
+            previewImage = image
             didLoad = true
         }
     }

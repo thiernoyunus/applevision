@@ -7,33 +7,32 @@ import PDFKit
 
 enum ReviewPreviewRenderer {
     private static let ciContext = CIContext(options: nil)
-    private static let pageCache = NSCache<NSString, NSImage>()
 
-    static func image(for issue: OCRReviewIssue) -> NSImage? {
-        guard let croppedImage = croppedCGImage(for: issue) else {
+    /// Decoded full-resolution source pages, shared by the whole-page preview, every line crop,
+    /// and the Apple Intelligence crop pass. Without this cache each line row re-opened and
+    /// re-rasterized its whole PDF page at 2x just to cut out one strip, which pegged the CPU
+    /// while scrolling Line Review or the checkpoint list. Cropping a cached page is cheap.
+    private static let sourceImageCache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.countLimit = 8
+        cache.totalCostLimit = 512 * 1024 * 1024
+        return cache
+    }()
+
+    /// Renders off the main thread so previews never block scrolling or typing.
+    static func loadImage(_ render: @escaping @Sendable () -> CGImage?) async -> NSImage? {
+        let cgImage = await Task.detached(priority: .userInitiated) {
+            render()
+        }.value
+        guard !Task.isCancelled, let cgImage else {
             return nil
         }
-
-        let size = NSSize(width: croppedImage.width, height: croppedImage.height)
-        return NSImage(cgImage: croppedImage, size: size)
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
-    static func image(for line: ReviewedLine) -> NSImage? {
-        guard let croppedImage = croppedCGImage(
-            sourcePath: line.sourcePath,
-            pageNumber: line.pageNumber,
-            boundingBox: line.boundingBox
-        ) else {
-            return nil
-        }
-
-        let size = NSSize(width: croppedImage.width, height: croppedImage.height)
-        return NSImage(cgImage: croppedImage, size: size)
-    }
-
-    static func pageImage(sourcePath: String, pageNumber: Int?) -> NSImage? {
+    static func pageCGImage(sourcePath: String, pageNumber: Int?) -> CGImage? {
         let cacheKey = "\(sourcePath)#\(pageNumber ?? 0)" as NSString
-        if let cachedImage = pageCache.object(forKey: cacheKey) {
+        if let cachedImage = sourceImageCache.object(forKey: cacheKey) {
             return cachedImage
         }
 
@@ -44,9 +43,16 @@ enum ReviewPreviewRenderer {
             return nil
         }
 
-        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        pageCache.setObject(image, forKey: cacheKey)
-        return image
+        sourceImageCache.setObject(cgImage, forKey: cacheKey, cost: cgImage.bytesPerRow * cgImage.height)
+        return cgImage
+    }
+
+    static func croppedCGImage(for line: ReviewedLine) -> CGImage? {
+        croppedCGImage(
+            sourcePath: line.sourcePath,
+            pageNumber: line.pageNumber,
+            boundingBox: line.boundingBox
+        )
     }
 
     static func croppedCGImage(for issue: OCRReviewIssue) -> CGImage? {
@@ -62,10 +68,7 @@ enum ReviewPreviewRenderer {
             return nil
         }
 
-        let sourceURL = URL(fileURLWithPath: sourcePath)
-        let cgImage = sourceCGImage(sourceURL: sourceURL, pageNumber: pageNumber)
-
-        guard let cgImage,
+        guard let cgImage = pageCGImage(sourcePath: sourcePath, pageNumber: pageNumber),
               let croppedImage = crop(cgImage: cgImage, to: boundingBox)
         else {
             return nil

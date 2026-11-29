@@ -95,36 +95,10 @@ public struct OCRService {
                 throw AppleVisionError.unableToRenderPDFPage(url.path, pageIndex + 1)
             }
 
-            let result: OCRResult
-
-            switch options.pdfTextMode {
-            case .preferEmbeddedText:
-                let extractedPDFText = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-                if !extractedPDFText.isEmpty {
-                    result = OCRResult(
-                        sourcePath: url.path,
-                        pageNumber: pageIndex + 1,
-                        lines: Self.makeTextLines(from: extractedPDFText)
-                    )
-                } else if let renderedPage = Self.renderPDFPage(page) {
-                    result = OCRResult(
-                        sourcePath: url.path,
-                        pageNumber: pageIndex + 1,
-                        lines: try recognizeText(in: renderedPage, orientation: .up)
-                    )
-                } else {
-                    throw AppleVisionError.unableToRenderPDFPage(url.path, pageIndex + 1)
-                }
-            case .ocrOnly:
-                guard let renderedPage = Self.renderPDFPage(page) else {
-                    throw AppleVisionError.unableToRenderPDFPage(url.path, pageIndex + 1)
-                }
-                result = OCRResult(
-                    sourcePath: url.path,
-                    pageNumber: pageIndex + 1,
-                    lines: try recognizeText(in: renderedPage, orientation: .up)
-                )
+            // Each page renders a large bitmap; drain it per page instead of once per file so
+            // long PDFs don't balloon memory (and swap) while OCR runs.
+            let result = try autoreleasepool {
+                try recognizePDFPage(page, at: url, pageIndex: pageIndex)
             }
 
             pageResults.append(result)
@@ -141,6 +115,28 @@ public struct OCRService {
         }
 
         return pageResults
+    }
+
+    private func recognizePDFPage(_ page: PDFPage, at url: URL, pageIndex: Int) throws -> OCRResult {
+        if options.pdfTextMode == .preferEmbeddedText {
+            let extractedPDFText = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !extractedPDFText.isEmpty {
+                return OCRResult(
+                    sourcePath: url.path,
+                    pageNumber: pageIndex + 1,
+                    lines: Self.makeTextLines(from: extractedPDFText)
+                )
+            }
+        }
+
+        guard let renderedPage = Self.renderPDFPage(page) else {
+            throw AppleVisionError.unableToRenderPDFPage(url.path, pageIndex + 1)
+        }
+        return OCRResult(
+            sourcePath: url.path,
+            pageNumber: pageIndex + 1,
+            lines: try recognizeText(in: renderedPage, orientation: .up)
+        )
     }
 
     private func recognizeText(in image: CGImage, orientation: CGImagePropertyOrientation) throws -> [OCRLine] {
