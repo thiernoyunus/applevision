@@ -55,6 +55,11 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                if let lowDiskSpaceHint {
+                    Label(lowDiskSpaceHint, systemImage: "internaldrive")
+                        .font(.callout.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -67,6 +72,20 @@ struct ContentView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.red.opacity(0.3), lineWidth: 1)
         )
+    }
+
+    /// Vision and PDF rendering fail with vague errors when the disk is full,
+    /// so point that out when free space is low.
+    private var lowDiskSpaceHint: String? {
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey]
+        guard let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: keys),
+              let available = values.volumeAvailableCapacityForImportantUsage,
+              available < 5_000_000_000
+        else {
+            return nil
+        }
+        let free = ByteCountFormatter.string(fromByteCount: available, countStyle: .file)
+        return "Your Mac is almost out of storage (\(free) free). Free up a few GB and try again."
     }
 
     private var isReviewing: Bool {
