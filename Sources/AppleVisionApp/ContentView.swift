@@ -16,12 +16,12 @@ struct ContentView: View {
             return .processing
         }
 
-        let message = viewModel.statusMessage.lowercased()
-        if message.contains("completed") || message.contains("saved") {
-            return .success
-        }
-        if message.contains("unable") || message.contains("failed") || message.contains("error") {
+        if hasError {
             return .error
+        }
+        let message = viewModel.statusMessage.lowercased()
+        if message.contains("completed") || message.hasPrefix("saved") {
+            return .success
         }
         if viewModel.hasPendingExport {
             return .reviewing
@@ -30,6 +30,43 @@ struct ContentView: View {
             return .ready
         }
         return .idle
+    }
+
+    /// Errors are detected first: an error message such as "couldn't be saved"
+    /// must not be shown as a success.
+    private var hasError: Bool {
+        let message = viewModel.statusMessage.lowercased()
+        let detail = viewModel.statusDetail.lowercased()
+        return detail.contains("stopped before completion")
+            || ["unable", "failed", "error", "couldn’t", "couldn't", "could not", "doesn’t exist", "not found"]
+                .contains { message.contains($0) }
+    }
+
+    private var errorBanner: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Something went wrong")
+                    .font(.headline)
+                Text(viewModel.statusMessage)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.red.opacity(0.1))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.3), lineWidth: 1)
+        )
     }
 
     private var isReviewing: Bool {
@@ -290,6 +327,10 @@ struct ContentView: View {
         } else {
             ScrollView(.vertical) {
                 VStack(spacing: 20) {
+                    if hasError, !viewModel.isProcessing {
+                        errorBanner
+                    }
+
                     if viewModel.isProcessing {
                         processingCard
                     } else if viewModel.droppedURLs.isEmpty {
@@ -1301,11 +1342,12 @@ struct ContentView: View {
             Text(statusStyle.title)
                 .font(.callout.weight(.semibold))
 
-            Text(viewModel.statusDetail)
+            Text(statusStyle == .error ? viewModel.statusMessage : viewModel.statusDetail)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .help(statusStyle == .error ? viewModel.statusMessage : viewModel.statusDetail)
 
             Spacer(minLength: 16)
 
