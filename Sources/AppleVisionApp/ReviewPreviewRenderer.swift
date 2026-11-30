@@ -155,8 +155,8 @@ enum ReviewPreviewRenderer {
         context.setFillColor(gray: 1.0, alpha: 1.0)
         context.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
         context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: 0, y: bounds.height)
-        context.scaleBy(x: 1.0, y: -1.0)
+        // A bitmap context already uses PDF's bottom-left origin, so no flip is needed.
+        // Flipping here rendered every PDF page upside down.
         context.translateBy(x: -bounds.minX, y: -bounds.minY)
         page.draw(with: OCRService.preferredPDFDisplayBox(for: page), to: context)
 

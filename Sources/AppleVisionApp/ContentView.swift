@@ -9,6 +9,7 @@ import Translation
 struct ContentView: View {
     @StateObject private var viewModel = AppViewModel()
     @State private var isTargeted = false
+    @State private var showsFlaggedLinesOnly = false
 
     private var statusStyle: ViewStatusStyle {
         if viewModel.isProcessing {
@@ -226,6 +227,7 @@ struct ContentView: View {
                     }
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
@@ -636,7 +638,9 @@ struct ContentView: View {
             }
 
             HStack(alignment: .top, spacing: 16) {
-                CheckpointIssuePreview(issue: issue)
+                if issue.boundingBox != nil {
+                    CheckpointIssuePreview(issue: issue)
+                }
 
                 VStack(alignment: .leading, spacing: 12) {
                     FieldCaption("Read as")
@@ -657,6 +661,10 @@ struct ContentView: View {
 
             issueSuggestions(issue)
             issueActions(issue)
+
+            if issue.boundingBox == nil {
+                noPictureNote
+            }
 
             if !issue.reasons.isEmpty {
                 Label(issue.reasons.joined(separator: " "), systemImage: "info.circle")
@@ -1075,14 +1083,21 @@ struct ContentView: View {
 
     private func reviewLineReviewCard(_ page: ReviewedPage) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            PanelHeader(title: "Line by Line", subtitle: "Each line next to the part of the page it came from.") {
-                pageIssueBadge(page)
+            PanelHeader(title: "Line by Line", subtitle: lineByLineSubtitle(page)) {
+                HStack(spacing: 12) {
+                    if page.issueCount > 0 {
+                        Toggle("Only lines to check", isOn: $showsFlaggedLinesOnly)
+                            .toggleStyle(.checkbox)
+                            .font(.callout)
+                    }
+                    pageIssueBadge(page)
+                }
             }
 
             if !page.lines.isEmpty {
                 ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(page.lines) { line in
+                        ForEach(visibleLines(in: page)) { line in
                             compactLineReviewRow(line)
                         }
                     }
@@ -1108,7 +1123,9 @@ struct ContentView: View {
 
     private func compactLineReviewRow(_ line: ReviewedLine) -> some View {
         HStack(alignment: .top, spacing: 16) {
-            CompactReviewLinePreview(line: line)
+            if line.boundingBox != nil {
+                CompactReviewLinePreview(line: line)
+            }
 
             selectedLineEditorBody(line)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1250,6 +1267,27 @@ struct ContentView: View {
             .fill(severityColor(severity))
             .frame(width: 4)
             .padding(.vertical, 1)
+    }
+
+    private var noPictureNote: some View {
+        Label("No picture for this line: its text came straight from the PDF. Choose \"Always Read the Page\" to compare against the scan.", systemImage: "photo.badge.exclamationmark")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func visibleLines(in page: ReviewedPage) -> [ReviewedLine] {
+        guard showsFlaggedLinesOnly, page.issueCount > 0 else {
+            return page.lines
+        }
+        return page.lines.filter { $0.issue != nil }
+    }
+
+    private func lineByLineSubtitle(_ page: ReviewedPage) -> String {
+        if page.lines.contains(where: { $0.boundingBox != nil }) {
+            return "Each line next to the part of the page it came from."
+        }
+        return "This page's text came from the PDF itself, so there are no line pictures."
     }
 
     // MARK: - Footer
