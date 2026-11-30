@@ -1,3 +1,4 @@
+import AppKit
 import AppleVisionCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -8,18 +9,22 @@ import Translation
 struct ContentView: View {
     @StateObject private var viewModel = AppViewModel()
     @State private var isTargeted = false
+    @State private var showsFlaggedLinesOnly = false
 
     private var statusStyle: ViewStatusStyle {
         if viewModel.isProcessing {
             return .processing
         }
 
+        if hasError {
+            return .error
+        }
         let message = viewModel.statusMessage.lowercased()
-        if message.contains("completed") || message.contains("saved") {
+        if message.contains("completed") || message.hasPrefix("saved") {
             return .success
         }
-        if message.contains("unable") || message.contains("failed") || message.contains("error") {
-            return .error
+        if viewModel.hasPendingExport {
+            return .reviewing
         }
         if !viewModel.droppedURLs.isEmpty {
             return .ready
@@ -27,33 +32,88 @@ struct ContentView: View {
         return .idle
     }
 
-    private var droppedSummary: String {
-        let names = viewModel.droppedURLs.map(\.lastPathComponent)
-        guard !names.isEmpty else {
-            return "Images, PDFs, and folders supported"
+    /// Errors are detected first: an error message such as "couldn't be saved"
+    /// must not be shown as a success.
+    private var hasError: Bool {
+        let message = viewModel.statusMessage.lowercased()
+        let detail = viewModel.statusDetail.lowercased()
+        return detail.contains("stopped before completion")
+            || ["unable", "failed", "error", "couldn’t", "couldn't", "could not", "doesn’t exist", "not found"]
+                .contains { message.contains($0) }
+    }
+
+    private var errorBanner: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Something went wrong")
+                    .font(.headline)
+                Text(viewModel.statusMessage)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let lowDiskSpaceHint {
+                    Label(lowDiskSpaceHint, systemImage: "internaldrive")
+                        .font(.callout.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
         }
-        if names.count <= 2 {
-            return names.joined(separator: " | ")
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.red.opacity(0.1))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.3), lineWidth: 1)
+        )
+    }
+
+    /// Vision and PDF rendering fail with vague errors when the disk is full,
+    /// so point that out when free space is low.
+    private var lowDiskSpaceHint: String? {
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey]
+        guard let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: keys),
+              let available = values.volumeAvailableCapacityForImportantUsage,
+              available < 5_000_000_000
+        else {
+            return nil
         }
-        return "\(names.prefix(2).joined(separator: " | ")) + \(names.count - 2) more"
+        let free = ByteCountFormatter.string(fromByteCount: available, countStyle: .file)
+        return "Your Mac is almost out of storage (\(free) free). Free up a few GB and try again."
+    }
+
+    private var isReviewing: Bool {
+        guard viewModel.hasPendingExport, let report = viewModel.reviewReport else {
+            return false
+        }
+        return !report.issues.isEmpty
     }
 
     var body: some View {
         translationManagedContent {
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    sidebar
-                    Divider().opacity(0.5)
-                    workspace
-                }
-                footerBar
+            NavigationSplitView {
+                sidebar
+                    .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 360)
+            } detail: {
+                workspace
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        footerBar
+                    }
+                    .toolbar { toolbarContent }
             }
+            .navigationTitle("AppleVision OCR")
         }
-        .background(windowBackground)
-        .frame(minWidth: 980, idealWidth: 1180, minHeight: 640, idealHeight: 700)
-        .animation(.easeInOut(duration: 0.18), value: isTargeted)
-        .animation(.easeInOut(duration: 0.18), value: viewModel.isProcessing)
-        .animation(.easeInOut(duration: 0.18), value: viewModel.generatedFiles)
+        .frame(minWidth: 960, idealWidth: 1200, minHeight: 640, idealHeight: 780)
+        .animation(.easeInOut(duration: 0.2), value: isTargeted)
+        .animation(.easeInOut(duration: 0.2), value: viewModel.isProcessing)
+        .animation(.easeInOut(duration: 0.2), value: viewModel.generatedFiles)
+        .animation(.easeInOut(duration: 0.2), value: viewModel.droppedURLs)
         .task {
             await viewModel.refreshTranslationAvailability()
         }
@@ -94,445 +154,426 @@ struct ContentView: View {
 #endif
     }
 
-    private var windowBackground: some View {
-        ZStack {
-            Color(nsColor: .windowBackgroundColor)
+    // MARK: - Toolbar
 
-            LinearGradient(
-                colors: [
-                    Color(red: 0.03, green: 0.05, blue: 0.12),
-                    Color(red: 0.05, green: 0.07, blue: 0.14),
-                    Color.black.opacity(0.96),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                presentFilePicker()
+            } label: {
+                Label("Add Files", systemImage: "plus")
+            }
+            .help("Add images, PDFs or folders (⌘O)")
+            .keyboardShortcut("o", modifiers: .command)
+            .disabled(viewModel.isProcessing || viewModel.hasPendingExport)
 
-            RadialGradient(
-                colors: [
-                    Color.white.opacity(0.12),
-                    Color.clear,
-                ],
-                center: .top,
-                startRadius: 40,
-                endRadius: 520
-            )
-            .blendMode(.screen)
+            Button {
+                viewModel.openOutputDirectory()
+            } label: {
+                Label("Show Output Folder", systemImage: "folder")
+            }
+            .help("Open the folder where files are saved")
+
+            Menu {
+                Button("Clear File List") {
+                    clearFiles()
+                }
+                .disabled(viewModel.droppedURLs.isEmpty || viewModel.isProcessing || viewModel.hasPendingExport)
+
+                Divider()
+
+                Button("Open Logs in Console") {
+                    viewModel.openLogs()
+                }
+            } label: {
+                Label("More", systemImage: "ellipsis.circle")
+            }
+            .help("More actions")
         }
-        .ignoresSafeArea()
     }
+
+    // MARK: - Sidebar
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            sidebarHeader
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 20) {
-                    sidebarSection(title: "Output Mode", footnote: "Choose which Arabic text variant to write when text files are included.") {
-                        modeOptionRow(
-                            title: "Both Versions",
-                            subtitle: "With harakat and without harakat",
-                            symbol: "square.grid.2x2",
-                            isSelected: viewModel.outputMode == .both
-                        ) {
-                            viewModel.outputMode = .both
-                        }
-                        modeOptionRow(
-                            title: "With Harakat",
-                            subtitle: "Keep vowel marks in the output",
-                            symbol: "text.line.first.and.arrowtriangle.forward",
-                            isSelected: viewModel.outputMode == .withHarakat
-                        ) {
-                            viewModel.outputMode = .withHarakat
-                        }
-                        modeOptionRow(
-                            title: "Without Harakat",
-                            subtitle: "Remove vowel marks after OCR",
-                            symbol: "eye.slash",
-                            isSelected: viewModel.outputMode == .withoutHarakat
-                        ) {
-                            viewModel.outputMode = .withoutHarakat
-                        }
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 22) {
+                SidebarSection(title: "Arabic Text", footnote: "Which version of the text to save.") {
+                    OptionRow(
+                        title: "Both Versions",
+                        subtitle: "With and without vowel marks",
+                        symbol: "square.split.2x1",
+                        isSelected: viewModel.outputMode == .both
+                    ) {
+                        viewModel.outputMode = .both
                     }
-
-                    sidebarSection(title: "Export Format", footnote: "Choose whether to write text files, a searchable PDF, or both.") {
-                        modeOptionRow(
-                            title: "Text Files",
-                            subtitle: "Write the current `.txt` exports only",
-                            symbol: "doc.text",
-                            isSelected: viewModel.exportChoice == .text
-                        ) {
-                            viewModel.exportChoice = .text
-                        }
-                        modeOptionRow(
-                            title: "Searchable PDF",
-                            subtitle: "Write one searchable PDF with embedded text",
-                            symbol: "doc.richtext",
-                            isSelected: viewModel.exportChoice == .searchablePDF
-                        ) {
-                            viewModel.exportChoice = .searchablePDF
-                        }
-                        modeOptionRow(
-                            title: "Both",
-                            subtitle: "Write the text files and the searchable PDF",
-                            symbol: "square.stack.3d.up",
-                            isSelected: viewModel.exportChoice == .both
-                        ) {
-                            viewModel.exportChoice = .both
-                        }
+                    OptionRow(
+                        title: "With Harakat",
+                        subtitle: "Keep the vowel marks",
+                        symbol: "character.textbox",
+                        isSelected: viewModel.outputMode == .withHarakat
+                    ) {
+                        viewModel.outputMode = .withHarakat
                     }
-
-                    sidebarSection(title: "PDF Handling", footnote: "Force OCR when a PDF's text layer is unreliable.") {
-                        modeOptionRow(
-                            title: "Prefer PDF Text",
-                            subtitle: "Use embedded text first when available",
-                            symbol: "doc.text",
-                            isSelected: viewModel.pdfTextMode == .preferEmbeddedText
-                        ) {
-                            viewModel.pdfTextMode = .preferEmbeddedText
-                        }
-                        modeOptionRow(
-                            title: "Force OCR",
-                            subtitle: "Render each PDF page and OCR the image",
-                            symbol: "exclamationmark.circle",
-                            isSelected: viewModel.pdfTextMode == .ocrOnly
-                        ) {
-                            viewModel.pdfTextMode = .ocrOnly
-                        }
+                    OptionRow(
+                        title: "Without Harakat",
+                        subtitle: "Remove the vowel marks",
+                        symbol: "textformat",
+                        isSelected: viewModel.outputMode == .withoutHarakat
+                    ) {
+                        viewModel.outputMode = .withoutHarakat
                     }
-
-                    sidebarSection(title: "Review Checkpoint", footnote: "Pause before export when OCR finds risky lines.") {
-                        Toggle(isOn: $viewModel.reviewBeforeExport) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Review Low-Confidence Lines")
-                                Text("Show suspicious lines and suggested fixes before writing files")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .toggleStyle(.switch)
-                    }
-
-                    outputFolderSection
-                }
-                .padding(18)
-            }
-
-            Spacer(minLength: 0)
-
-            sidebarActions
-        }
-        .frame(width: 320)
-        .background(.ultraThinMaterial.opacity(0.78))
-    }
-
-    private var sidebarHeader: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("AppleVision OCR")
-                .font(.system(size: 26, weight: .semibold))
-
-            Text("Native OCR utility for images and PDFs")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        .padding(18)
-    }
-
-    private func sidebarSection<Content: View>(title: String, footnote: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.headline)
-
-            content()
-
-            Text(footnote)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-        .padding(16)
-        .background(sidebarPanelFill)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
-    }
-
-    private func modeOptionRow(title: String, subtitle: String, symbol: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: symbol)
-                    .frame(width: 18)
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .foregroundStyle(.primary)
-                    Text(subtitle)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
                 }
 
-                Spacer(minLength: 8)
+                SidebarSection(title: "Save As", footnote: nil) {
+                    OptionRow(
+                        title: "Text Files",
+                        subtitle: "Plain .txt files",
+                        symbol: "doc.plaintext",
+                        isSelected: viewModel.exportChoice == .text
+                    ) {
+                        viewModel.exportChoice = .text
+                    }
+                    OptionRow(
+                        title: "Searchable PDF",
+                        subtitle: "Looks like the original, text is selectable",
+                        symbol: "doc.richtext",
+                        isSelected: viewModel.exportChoice == .searchablePDF
+                    ) {
+                        viewModel.exportChoice = .searchablePDF
+                    }
+                    OptionRow(
+                        title: "Text and PDF",
+                        subtitle: "Save both kinds of file",
+                        symbol: "doc.on.doc",
+                        isSelected: viewModel.exportChoice == .both
+                    ) {
+                        viewModel.exportChoice = .both
+                    }
+                }
 
-                SelectionPill(isSelected: isSelected)
+                SidebarSection(title: "PDF Pages", footnote: "Always read the page if a PDF's own text is garbled.") {
+                    OptionRow(
+                        title: "Use PDF Text First",
+                        subtitle: "Faster when the PDF already has text",
+                        symbol: "bolt",
+                        isSelected: viewModel.pdfTextMode == .preferEmbeddedText
+                    ) {
+                        viewModel.pdfTextMode = .preferEmbeddedText
+                    }
+                    OptionRow(
+                        title: "Always Read the Page",
+                        subtitle: "Run OCR on every PDF page",
+                        symbol: "doc.viewfinder",
+                        isSelected: viewModel.pdfTextMode == .ocrOnly
+                    ) {
+                        viewModel.pdfTextMode = .ocrOnly
+                    }
+                }
+
+                SidebarSection(title: "Review", footnote: nil) {
+                    Toggle(isOn: $viewModel.reviewBeforeExport) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Check uncertain lines")
+                                .font(.callout.weight(.medium))
+                            Text("Pause before saving if some lines look wrong")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+
+                outputFolderSection
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(isSelected ? Color.accentColor.opacity(0.14) : Color.white.opacity(0.03))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 20)
+            .disabled(viewModel.isProcessing)
         }
-        .buttonStyle(.plain)
     }
 
     private var outputFolderSection: some View {
-        sidebarSection(title: "Output Folder", footnote: "Generated text files and PDFs are written in this folder.") {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(viewModel.outputDirectory.path)
-                    .textSelection(.enabled)
-                    .font(.system(.footnote, design: .monospaced))
-                    .lineLimit(2)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.04))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        SidebarSection(title: "Save To", footnote: nil) {
+            HStack(spacing: 10) {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: viewModel.outputDirectory.path))
+                    .resizable()
+                    .frame(width: 26, height: 26)
 
-                Button("Choose Folder") {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(viewModel.outputDirectory.lastPathComponent)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    Text(abbreviatedPath(viewModel.outputDirectory))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(viewModel.outputDirectory.path)
+                }
+
+                Spacer(minLength: 6)
+
+                Button("Change…") {
                     viewModel.chooseOutputDirectory()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        }
+    }
+
+    // MARK: - Workspace
+
+    @ViewBuilder
+    private var workspace: some View {
+        if isReviewing, let report = viewModel.reviewReport {
+            if viewModel.isFullReviewActive {
+                fullReviewWorkspace
+            } else {
+                ScrollView(.vertical) {
+                    checkpointReviewPanel(report)
+                        .padding(28)
+                        .frame(maxWidth: 900)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        } else {
+            ScrollView(.vertical) {
+                VStack(spacing: 20) {
+                    if hasError, !viewModel.isProcessing {
+                        errorBanner
+                    }
+
+                    if viewModel.isProcessing {
+                        processingCard
+                    } else if viewModel.droppedURLs.isEmpty {
+                        dropZone
+                    } else {
+                        queueCard
+                    }
+
+                    if !viewModel.generatedFiles.isEmpty, !viewModel.isProcessing {
+                        generatedFilesPanel
+                    }
+                }
+                .padding(28)
+                .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
-        }
-    }
-
-    private var sidebarActions: some View {
-        VStack(spacing: 10) {
-            Divider().opacity(0.35)
-
-            Button {
-                viewModel.processDroppedItems()
-            } label: {
-                Text(buttonTitle)
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(viewModel.isProcessing || viewModel.droppedURLs.isEmpty)
-
-            Button("Open Output Folder") {
-                viewModel.openOutputDirectory()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .frame(maxWidth: .infinity)
-
-            Button("Open Logs") {
-                viewModel.openLogs()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .frame(maxWidth: .infinity)
-        }
-        .padding(18)
-        .background(.regularMaterial.opacity(0.76))
-    }
-
-    private var workspace: some View {
-        ZStack {
-            workspaceBackground
-
-            if viewModel.hasPendingExport,
-               let report = viewModel.reviewReport,
-               !report.issues.isEmpty {
-                Group {
-                    if viewModel.isFullReviewActive {
-                        fullReviewWorkspace
-                    } else {
-                        ScrollView(.vertical, showsIndicators: false) {
-                            VStack(spacing: 22) {
-                                checkpointReviewPanel(report)
-                            }
-                            .padding(28)
-                            .frame(maxWidth: .infinity)
-                        }
-                    }
-                }
-            } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 22) {
-                        dropZone
-
-                        if !viewModel.generatedFiles.isEmpty {
-                            generatedFilesPanel
-                        }
-                    }
-                    .padding(28)
-                    .frame(maxWidth: .infinity)
+            .overlay {
+                if isTargeted, !viewModel.droppedURLs.isEmpty {
+                    dropOverlay
                 }
             }
-        }
-    }
-
-    private var workspaceBackground: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color.black.opacity(0.15),
-                    Color.clear,
-                    Color.black.opacity(0.25),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-            RoundedRectangle(cornerRadius: 0, style: .continuous)
-                .fill(.black.opacity(0.12))
+            .onDrop(of: [UTType.fileURL], isTargeted: $isTargeted) { providers in
+                handleDrop(providers)
+            }
         }
     }
 
     private var dropZone: some View {
         VStack(spacing: 18) {
-            Image(systemName: viewModel.isProcessing ? "waveform.path.ecg" : "doc.text.viewfinder")
-                .font(.system(size: 46, weight: .light))
-                .foregroundStyle(isTargeted ? Color.accentColor : Color.white.opacity(0.85))
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor.opacity(isTargeted ? 0.2 : 0.1))
+                    .frame(width: 92, height: 92)
+                Image(systemName: isTargeted ? "arrow.down.doc.fill" : "doc.text.viewfinder")
+                    .font(.system(size: 40, weight: .regular))
+                    .foregroundStyle(Color.accentColor)
+            }
 
-            VStack(spacing: 10) {
-                Text(viewModel.isProcessing ? "Processing Files" : "Drop Files or Folders Here")
-                    .font(.system(size: 23, weight: .semibold))
+            VStack(spacing: 8) {
+                Text(isTargeted ? "Drop to Add" : "Drop Your Pages Here")
+                    .font(.title2.weight(.semibold))
 
-                Text(viewModel.isProcessing ? processingSubtitle : droppedSummary)
-                    .font(.title3)
+                Text("Photos, scans, PDFs or a whole folder. Pages are read in order, right on your Mac.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
             }
 
-            if viewModel.isProcessing {
-                VStack(spacing: 10) {
-                    ProgressView(value: viewModel.progressValue)
-                        .progressViewStyle(.linear)
-                        .tint(.accentColor)
-                        .frame(maxWidth: 360)
-
-                    HStack(spacing: 12) {
-                        Text("\(viewModel.completedUnitCount) / \(max(viewModel.totalUnitCount, 1))")
-                        if let estimate = viewModel.estimatedTimeRemaining {
-                            Text(estimate)
-                        } else {
-                            Text("Estimating remaining time...")
-                        }
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                }
-            } else if !viewModel.droppedURLs.isEmpty {
-                Label("\(viewModel.droppedURLs.count) item\(viewModel.droppedURLs.count == 1 ? "" : "s") ready", systemImage: "checkmark.circle.fill")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
+            Button {
+                presentFilePicker()
+            } label: {
+                Label("Choose Files…", systemImage: "plus")
+                    .padding(.horizontal, 6)
             }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+
+            Text("or press ⌘O")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
         }
-        .frame(maxWidth: 720)
-        .frame(height: 390)
+        .padding(40)
         .frame(maxWidth: .infinity)
+        .frame(minHeight: 380)
         .background(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(.regularMaterial.opacity(0.74))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .strokeBorder(Color.white.opacity(isTargeted ? 0.24 : 0.12), lineWidth: isTargeted ? 1.6 : 1)
-                )
-                .shadow(color: Color.black.opacity(0.22), radius: 22, y: 14)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(isTargeted ? Color.accentColor.opacity(0.06) : Color.primary.opacity(0.025))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-                .padding(20)
-        )
-        .scaleEffect(isTargeted ? 1.01 : 1)
-        .opacity(viewModel.isProcessing ? 0.98 : 1)
-        .onDrop(of: [UTType.fileURL], isTargeted: $isTargeted) { providers in
-            viewModel.handleDrop(providers: providers)
-        }
-    }
-
-    private var processingSubtitle: String {
-        if let label = viewModel.currentProcessingLabel {
-            return label
-        }
-        return "OCR is running with Arabic defaults."
-    }
-
-    private var buttonTitle: String {
-        if viewModel.isProcessing {
-            return "Processing..."
-        }
-        if viewModel.hasPendingExport {
-            return "Export Files"
-        }
-        return "Process Files"
-    }
-
-    private var generatedFilesPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("Generated Files")
-                    .font(.headline)
-                Spacer()
-                Text("\(viewModel.generatedFiles.count)")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-
-            VStack(spacing: 10) {
-                ForEach(viewModel.generatedFiles, id: \.path) { fileURL in
-                    generatedFileRow(fileURL)
-                }
-            }
-        }
-        .padding(18)
-        .frame(maxWidth: 720)
-        .frame(maxWidth: .infinity, alignment: .center)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(.thinMaterial.opacity(0.7))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(
+                    isTargeted ? Color.accentColor : Color.secondary.opacity(0.35),
+                    style: StrokeStyle(lineWidth: isTargeted ? 2 : 1.5, dash: [8, 6])
                 )
         )
+        .contentShape(Rectangle())
     }
 
-    private func generatedFileRow(_ fileURL: URL) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: fileURL.pathExtension.lowercased() == "pdf" ? "doc.richtext" : "doc.text")
-                .foregroundStyle(.secondary)
+    private var dropOverlay: some View {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.08))
+            )
+            .overlay(
+                Label("Drop to add more pages", systemImage: "plus.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(Color.accentColor)
+            )
+            .padding(16)
+            .allowsHitTesting(false)
+    }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(fileURL.lastPathComponent)
-                    .font(.callout.weight(.medium))
-                Text(fileURL.path)
-                    .font(.footnote)
+    private var queueCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(queueTitle)
+                        .font(.title3.weight(.semibold))
+                    Text("Drop more here, or press Read Pages to start.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Add More…") {
+                    presentFilePicker()
+                }
+                Button("Clear") {
+                    clearFiles()
+                }
+            }
+            .padding(18)
+
+            Divider()
+
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(viewModel.droppedURLs, id: \.self) { url in
+                        QueuedFileRow(url: url) {
+                            removeFile(url)
+                        }
+                        if url != viewModel.droppedURLs.last {
+                            Divider().padding(.leading, 56)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 300)
+
+            Divider()
+
+            HStack(spacing: 12) {
+                Label(settingsSummary, systemImage: "slider.horizontal.3")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer()
+
+                Button {
+                    viewModel.processDroppedItems()
+                } label: {
+                    Label("Read Pages", systemImage: "text.viewfinder")
+                        .padding(.horizontal, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("Start reading (⌘↩)")
+            }
+            .padding(18)
+        }
+        .cardStyle()
+    }
+
+    private var processingCard: some View {
+        VStack(spacing: 20) {
+            ProgressView()
+                .controlSize(.large)
+
+            VStack(spacing: 6) {
+                Text("Reading Your Pages")
+                    .font(.title2.weight(.semibold))
+                Text(viewModel.currentProcessingLabel ?? "Getting ready…")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
 
-            Spacer()
+            VStack(spacing: 8) {
+                ProgressView(value: viewModel.progressValue)
+                    .progressViewStyle(.linear)
 
-            if let tag = generatedFileTag(for: fileURL) {
-                Text(tag)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.05))
-                    .clipShape(Capsule())
+                HStack {
+                    Text("\(viewModel.completedUnitCount) of \(max(viewModel.totalUnitCount, 1)) done")
+                    Spacer()
+                    Text(viewModel.estimatedTimeRemaining ?? "Estimating time left…")
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
             }
+            .frame(maxWidth: 420)
         }
-        .padding(12)
-        .background(Color.white.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(40)
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 320)
+        .cardStyle()
+    }
+
+    private var generatedFilesPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label("Saved Files", systemImage: "checkmark.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.green)
+                Text("\(viewModel.generatedFiles.count)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                Spacer()
+                Button("Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting(viewModel.generatedFiles)
+                }
+            }
+            .padding(18)
+
+            Divider()
+
+            VStack(spacing: 0) {
+                ForEach(viewModel.generatedFiles, id: \.path) { fileURL in
+                    GeneratedFileRow(url: fileURL, tag: generatedFileTag(for: fileURL))
+                    if fileURL != viewModel.generatedFiles.last {
+                        Divider().padding(.leading, 56)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .cardStyle()
     }
 
     private func generatedFileTag(for fileURL: URL) -> String? {
@@ -540,199 +581,503 @@ struct ContentView: View {
         if fileURL.pathExtension.lowercased() == "pdf" {
             return "Searchable PDF"
         }
-        if name.contains("with_harakat") {
-            return "With Harakat"
-        }
         if name.contains("without_harakat") {
             return "Without Harakat"
         }
-        if name.contains("translated_english") {
-            return "Translated: English"
+        if name.contains("with_harakat") {
+            return "With Harakat"
         }
-        if name.contains("translated_french") {
-            return "Translated: French"
-        }
-        if name.contains("translated_spanish") {
-            return "Translated: Spanish"
-        }
-        if name.contains("translated_german") {
-            return "Translated: German"
+        for target in ["english", "french", "spanish", "german"] where name.contains("translated_\(target)") {
+            return "Translated · \(target.capitalized)"
         }
         return nil
     }
 
+    // MARK: - Checkpoint review
+
     private func checkpointReviewPanel(_ report: OCRReviewReport) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Review Checkpoint")
-                        .font(.headline)
-                    Text("Check the suspicious lines first, then either export now or continue into the full reading desk for page-by-page review.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 20) {
+            checkpointHeader(report)
 
-                Spacer()
-
-                if viewModel.hasPendingExport {
-                    VStack(alignment: .trailing, spacing: 8) {
-                        HStack(spacing: 8) {
-                            pageCountBadge(title: "Critical", count: report.criticalCount, color: Color.red.opacity(0.9))
-                            pageCountBadge(title: "Warnings", count: report.warningCount, color: Color.orange.opacity(0.9))
-                            pageCountBadge(title: "Pages", count: affectedPageCount(report), color: .secondary)
-                        }
-
-                        HStack(spacing: 8) {
-                            Button("Use All Suggestions") {
-                                viewModel.useSuggestedTextForAll()
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button("Use Critical Only") {
-                                viewModel.useSuggestedTextForCritical()
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button("Jump to First Flagged") {
-                                viewModel.jumpToFirstFlaggedReviewPage()
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button("Restore All OCR") {
-                                viewModel.restoreAllOCRText()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        HStack(spacing: 8) {
-                            Button("Export Now") {
-                                viewModel.exportPendingOutputs()
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button("Continue To Full Review") {
-                                viewModel.openFullReview()
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 ForEach(report.issues) { issue in
                     checkpointIssueRow(issue)
                 }
             }
 
-            checkpointUtilitiesPanel
+            appleIntelligencePanel
+            translationPanel
+        }
+    }
+
+    private func checkpointHeader(_ report: OCRReviewReport) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(report.issues.count == 1 ? "Check 1 Uncertain Line" : "Check \(report.issues.count) Uncertain Lines")
+                        .font(.title2.weight(.semibold))
+                    Text("Fix these lines first. Then save now, or open the full review to read every page next to its text.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 12)
+
+                HStack(spacing: 8) {
+                    if report.criticalCount > 0 {
+                        StatChip(value: report.criticalCount, label: "critical", color: .red)
+                    }
+                    if report.warningCount > 0 {
+                        StatChip(value: report.warningCount, label: report.warningCount == 1 ? "warning" : "warnings", color: .orange)
+                    }
+                    let pages = affectedPageCount(report)
+                    StatChip(value: pages, label: pages == 1 ? "page" : "pages", color: .secondary)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Menu {
+                    Button("Use All Suggestions") {
+                        viewModel.useSuggestedTextForAll()
+                    }
+                    Button("Use Suggestions for Critical Lines Only") {
+                        viewModel.useSuggestedTextForCritical()
+                    }
+                    Divider()
+                    Button("Undo All Changes") {
+                        viewModel.restoreAllOCRText()
+                    }
+                } label: {
+                    Label("Quick Fixes", systemImage: "wand.and.stars")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Spacer()
+
+                Button("Save Now") {
+                    viewModel.exportPendingOutputs()
+                }
+                .controlSize(.large)
+                .help("Save the files with the text as it is now")
+
+                Button {
+                    viewModel.openFullReview()
+                } label: {
+                    Label("Review Every Page", systemImage: "book.pages")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.return, modifiers: .command)
+            }
+        }
+        .padding(20)
+        .cardStyle()
+    }
+
+    private func checkpointIssueRow(_ issue: OCRReviewIssue) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                SeverityBadge(severity: issue.severity)
+                Text(issueLocation(issue))
+                    .font(.callout.weight(.medium))
+                Text(issueFilename(issue))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button {
+                    viewModel.revealSource(for: issue)
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .buttonStyle(.borderless)
+                .help("Show the original file in Finder")
+            }
+
+            HStack(alignment: .top, spacing: 16) {
+                if issue.boundingBox != nil {
+                    CheckpointIssuePreview(issue: issue)
+                }
+
+                VStack(alignment: .leading, spacing: 12) {
+                    FieldCaption("Read as")
+                    ArabicText(issue.originalText, size: 17)
+                        .foregroundStyle(.secondary)
+
+                    FieldCaption("Save as")
+                    ArabicTextField(
+                        text: Binding(
+                            get: { viewModel.reviewText(for: issue) },
+                            set: { viewModel.setReviewText($0, for: issue) }
+                        ),
+                        lineLimit: 1...4
+                    )
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            issueSuggestions(issue)
+            issueActions(issue)
+
+            if issue.boundingBox == nil {
+                noPictureNote
+            }
+
+            if !issue.reasons.isEmpty {
+                Label(issue.reasons.joined(separator: " "), systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .cardStyle()
+        .overlay(alignment: .leading) {
+            severityStripe(issue.severity)
+        }
+    }
+
+    @ViewBuilder
+    private func issueSuggestions(_ issue: OCRReviewIssue) -> some View {
+        if let suggestedText = issue.suggestedText {
+            SuggestionCallout(
+                title: "Suggested fix",
+                symbol: "wand.and.stars",
+                text: suggestedText,
+                detail: nil,
+                tint: .accentColor
+            )
+        }
+
+        if let aiSuggestion = viewModel.appleIntelligenceSuggestion(for: issue) {
+            SuggestionCallout(
+                title: "Apple Intelligence",
+                symbol: "sparkles",
+                text: aiSuggestion.correctedText,
+                detail: aiSuggestion.reason,
+                tint: .purple
+            )
+        }
+
+        if let error = viewModel.appleIntelligenceError(for: issue) {
+            Label(error, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+    }
+
+    private func issueActions(_ issue: OCRReviewIssue) -> some View {
+        HStack(spacing: 8) {
+            if issue.suggestedText != nil {
+                Button("Use Suggestion") {
+                    viewModel.useSuggestedText(for: issue)
+                }
+            }
+
+            if viewModel.appleIntelligenceSuggestion(for: issue) != nil {
+                Button("Use AI Fix") {
+                    viewModel.useAppleIntelligenceSuggestion(for: issue)
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button {
+                    viewModel.suggestWithAppleIntelligence(for: issue)
+                } label: {
+                    if viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue) {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("Asking…")
+                        }
+                    } else {
+                        Label("Ask Apple Intelligence", systemImage: "sparkles")
+                    }
+                }
+                .disabled(!viewModel.canUseAppleIntelligence || viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue))
+                .help(viewModel.canUseAppleIntelligence ? "Get a suggested fix for this line" : viewModel.appleIntelligenceAvailability.message)
+            }
+
+            Spacer()
+
+            Button {
+                viewModel.restoreOriginalText(for: issue)
+            } label: {
+                Label("Undo", systemImage: "arrow.uturn.backward")
+            }
+            .buttonStyle(.borderless)
+            .help("Go back to the text the app read")
+        }
+    }
+
+    private var appleIntelligencePanel: some View {
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: viewModel.canUseAppleIntelligence ? "sparkles" : "sparkles.slash")
+                .font(.title2)
+                .foregroundStyle(viewModel.canUseAppleIntelligence ? Color.purple : Color.secondary)
+                .frame(width: 32)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Apple Intelligence")
+                    .font(.headline)
+                Text(viewModel.appleIntelligenceAvailability.message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 12)
+
+            Button {
+                viewModel.suggestWithAppleIntelligenceForAllFlaggedLines()
+            } label: {
+                if viewModel.isGeneratingAppleIntelligenceForAllFlaggedLines {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Suggesting…")
+                    }
+                } else {
+                    Text("Suggest Fixes for All")
+                }
+            }
+            .disabled(!viewModel.canUseAppleIntelligence || viewModel.isGeneratingAppleIntelligenceForAllFlaggedLines)
         }
         .padding(18)
-        .frame(maxWidth: 760)
-        .frame(maxWidth: .infinity, alignment: .center)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(.thinMaterial.opacity(0.7))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-                )
-        )
+        .cardStyle()
     }
+
+    private var translationPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Toggle(isOn: $viewModel.translateReviewedDocument) {
+                HStack(spacing: 14) {
+                    Image(systemName: "globe")
+                        .font(.title2)
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 32)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Translate When Saving")
+                            .font(.headline)
+                        Text("Also save a translated copy of the reviewed text.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+            }
+            .toggleStyle(.switch)
+            .disabled(viewModel.isProcessing)
+
+            if viewModel.translateReviewedDocument {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    SettingRow(label: "Service") {
+                        Picker("Service", selection: $viewModel.translationProvider) {
+                            ForEach(TranslationProvider.allCases) { provider in
+                                Text(provider.displayName).tag(provider)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+
+                    SettingRow(label: "Language") {
+                        Picker("Language", selection: $viewModel.translationTarget) {
+                            ForEach(DocumentTranslationTarget.allCases) { language in
+                                Text(language.displayName).tag(language)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+
+                    if viewModel.translationProvider == .openAI {
+                        SettingRow(label: "Model") {
+                            Picker("Model", selection: $viewModel.openAITranslationModel) {
+                                ForEach(OpenAITranslationModel.allCases) { model in
+                                    Text(model.displayName).tag(model)
+                                }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+
+                        SettingRow(label: "API key") {
+                            HStack(spacing: 8) {
+                                SecureField("sk-…", text: $viewModel.openAIAPIKey)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 280)
+                                Button("Save") {
+                                    viewModel.saveOpenAIAPIKey()
+                                }
+                                .disabled(viewModel.openAIAPIKey.isEmpty)
+                                Button("Remove") {
+                                    viewModel.clearOpenAIAPIKey()
+                                }
+                                .disabled(viewModel.openAIAPIKey.isEmpty)
+                            }
+                        }
+
+                        Text("Your key is kept in your Mac's Keychain.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 96)
+                    }
+                }
+                .disabled(viewModel.isProcessing)
+
+                Label(
+                    viewModel.translationAvailability.message,
+                    systemImage: viewModel.canTranslateReviewedDocument ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                )
+                .font(.callout)
+                .foregroundStyle(viewModel.canTranslateReviewedDocument ? Color.green : Color.orange)
+            }
+
+            if let translationErrorMessage = viewModel.translationErrorMessage {
+                Label(translationErrorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(18)
+        .cardStyle()
+    }
+
+    // MARK: - Full review
 
     private var fullReviewWorkspace: some View {
         Group {
             if let fullReviewState = viewModel.fullReviewState,
                let selectedPage = viewModel.selectedReviewPage {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 0) {
                     fullReviewToolbar(fullReviewState: fullReviewState, selectedPage: selectedPage)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 14)
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(Array(fullReviewState.pages.enumerated()), id: \.element.id) { index, page in
-                                Button {
-                                    viewModel.selectReviewPage(index: index)
-                                } label: {
-                                    reviewPageChip(
-                                        page: page,
-                                        index: index,
-                                        isSelected: index == fullReviewState.selectedPageIndex
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 28)
+                    if fullReviewState.pages.count > 1 {
+                        pageStrip(fullReviewState)
+                            .padding(.bottom, 14)
                     }
 
+                    Divider()
+
                     fullReviewWorkspaceBody(selectedPage)
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(20)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
-                .padding(.top, 24)
+            }
+        }
+    }
+
+    private func pageStrip(_ fullReviewState: FullDocumentReviewState) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(fullReviewState.pages.enumerated()), id: \.element.id) { index, page in
+                        Button {
+                            viewModel.selectReviewPage(index: index)
+                        } label: {
+                            reviewPageChip(
+                                page: page,
+                                index: index,
+                                isSelected: index == fullReviewState.selectedPageIndex
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .id(index)
+                    }
+                }
+                .padding(.horizontal, 24)
+            }
+            .onChange(of: fullReviewState.selectedPageIndex) { index in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(index, anchor: .center)
+                }
             }
         }
     }
 
     private func fullReviewToolbar(fullReviewState: FullDocumentReviewState, selectedPage: ReviewedPage) -> some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Full Review Workspace")
-                    .font(.headline)
+        HStack(spacing: 14) {
+            Button {
+                viewModel.returnToCheckpointReview()
+            } label: {
+                Label("Uncertain Lines", systemImage: "chevron.left")
+            }
+            .buttonStyle(.borderless)
+            .help("Go back to the list of uncertain lines")
+
+            Divider().frame(height: 20)
+
+            VStack(alignment: .leading, spacing: 1) {
                 Text(reviewPageTitle(selectedPage))
-                    .font(.footnote.monospaced())
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(selectedPage.lineCount) line\(selectedPage.lineCount == 1 ? "" : "s") on this page")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Spacer()
+            Spacer(minLength: 12)
 
-            HStack(spacing: 10) {
-                Button("Back To Checkpoint") {
-                    viewModel.returnToCheckpointReview()
+            Picker("View", selection: Binding(
+                get: { viewModel.fullReviewMode },
+                set: { viewModel.selectFullReviewMode($0) }
+            )) {
+                ForEach(FullReviewMode.allCases) { mode in
+                    Text(mode == .page ? "Whole Page" : "Line by Line").tag(mode)
                 }
-                .buttonStyle(.bordered)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
 
-                Button("Previous") {
+            HStack(spacing: 2) {
+                Button {
                     viewModel.goToPreviousReviewPage()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .frame(width: 18)
                 }
-                .buttonStyle(.bordered)
                 .disabled(!viewModel.canGoToPreviousReviewPage)
+                .keyboardShortcut(.leftArrow, modifiers: .command)
+                .help("Previous page (⌘←)")
 
-                Text("Page \(fullReviewState.selectedPageIndex + 1) of \(fullReviewState.pages.count)")
-                    .font(.footnote.monospacedDigit())
+                Text("\(fullReviewState.selectedPageIndex + 1) / \(fullReviewState.pages.count)")
+                    .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 52)
 
-                Picker("Review Mode", selection: Binding(
-                    get: { viewModel.fullReviewMode },
-                    set: { viewModel.selectFullReviewMode($0) }
-                )) {
-                    ForEach(FullReviewMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 210)
-
-                Button("Next") {
+                Button {
                     viewModel.goToNextReviewPage()
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .frame(width: 18)
                 }
-                .buttonStyle(.bordered)
                 .disabled(!viewModel.canGoToNextReviewPage)
-
-                Button("Reveal Source") {
-                    viewModel.revealSource(for: selectedPage)
-                }
-                .buttonStyle(.bordered)
-
-                Button("Export Reviewed Files") {
-                    viewModel.exportPendingOutputs()
-                }
-                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.rightArrow, modifiers: .command)
+                .help("Next page (⌘→)")
             }
+
+            Button {
+                viewModel.revealSource(for: selectedPage)
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .help("Show the original file in Finder")
+
+            Button {
+                viewModel.exportPendingOutputs()
+            } label: {
+                Label("Save Files", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut("s", modifiers: .command)
+            .help("Save the reviewed files (⌘S)")
         }
-        .padding(.horizontal, 28)
     }
 
     @ViewBuilder
@@ -748,272 +1093,22 @@ struct ContentView: View {
         }
     }
 
-    private func checkpointIssueRow(_ issue: OCRReviewIssue) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            CheckpointIssuePreview(issue: issue)
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(issueLocation(issue))
-                            .font(.footnote.monospaced())
-                            .foregroundStyle(.secondary)
-                        Text(issueFilename(issue))
-                            .font(.callout.weight(.medium))
-                    }
-
-                    Spacer()
-
-                    Text(issue.severity.displayName)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(issue.severity == .critical ? Color.red.opacity(0.9) : Color.orange.opacity(0.9))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.05))
-                        .clipShape(Capsule())
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Current OCR")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(issue.originalText)
-                        .font(.body.monospaced())
-                        .textSelection(.enabled)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Text To Export")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField(
-                        "Edit the final text for export",
-                        text: Binding(
-                            get: { viewModel.reviewText(for: issue) },
-                            set: { viewModel.setReviewText($0, for: issue) }
-                        ),
-                        axis: .vertical
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...4)
-                }
-
-                HStack(spacing: 8) {
-                    if issue.suggestedText != nil {
-                        Button("Use Suggestion") {
-                            viewModel.useSuggestedText(for: issue)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Button("Restore OCR") {
-                        viewModel.restoreOriginalText(for: issue)
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button(viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue) ? "Asking Apple Intelligence..." : "Ask Apple Intelligence") {
-                        viewModel.suggestWithAppleIntelligence(for: issue)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!viewModel.canUseAppleIntelligence || viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue))
-
-                    if viewModel.appleIntelligenceSuggestion(for: issue) != nil {
-                        Button("Use AI Suggestion") {
-                            viewModel.useAppleIntelligenceSuggestion(for: issue)
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
-
-                if let suggestedText = issue.suggestedText {
-                    Label(suggestedText, systemImage: "wand.and.stars")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-
-                if let aiSuggestion = viewModel.appleIntelligenceSuggestion(for: issue) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(aiSuggestion.correctedText)
-                            .font(.callout.monospaced())
-                            .textSelection(.enabled)
-                        Text(aiSuggestion.reason)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Text(issue.reasons.joined(separator: " "))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(14)
-        .background(Color.white.opacity(0.035))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
-        )
-    }
-
-    private var checkpointUtilitiesPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Image(systemName: viewModel.canUseAppleIntelligence ? "sparkles" : "sparkles.slash")
-                        .foregroundStyle(viewModel.canUseAppleIntelligence ? Color.accentColor : .secondary)
-
-                    Text("Apple Intelligence")
-                        .font(.subheadline.weight(.semibold))
-
-                    Spacer()
-
-                    Button(viewModel.isGeneratingAppleIntelligenceForAllFlaggedLines ? "Generating Suggestions..." : "Suggest All Flagged Lines") {
-                        viewModel.suggestWithAppleIntelligenceForAllFlaggedLines()
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!viewModel.canUseAppleIntelligence || viewModel.isGeneratingAppleIntelligenceForAllFlaggedLines)
-                }
-
-                Text(viewModel.appleIntelligenceAvailability.message)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(14)
-            .background(Color.white.opacity(0.03))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-            checkpointTranslationPanel
-        }
-    }
-
-    private var checkpointTranslationPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Export Options")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Toggle("", isOn: $viewModel.translateReviewedDocument)
-                    .labelsHidden()
-                    .disabled(viewModel.isProcessing)
-            }
-
-            HStack {
-                Text("Provider")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                Picker("Provider", selection: $viewModel.translationProvider) {
-                    ForEach(TranslationProvider.allCases) { provider in
-                        Text(provider.displayName).tag(provider)
-                    }
-                }
-                .pickerStyle(.menu)
-                .disabled(viewModel.isProcessing)
-            }
-
-            HStack {
-                Text("Target Language")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                Picker("Target Language", selection: $viewModel.translationTarget) {
-                    ForEach(DocumentTranslationTarget.allCases) { language in
-                        Text(language.displayName).tag(language)
-                    }
-                }
-                .pickerStyle(.menu)
-                .disabled(viewModel.isProcessing)
-            }
-
-            if viewModel.translationProvider == .openAI {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("OpenAI Model")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
-
-                        Picker("OpenAI Model", selection: $viewModel.openAITranslationModel) {
-                            ForEach(OpenAITranslationModel.allCases) { model in
-                                Text(model.displayName).tag(model)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .disabled(viewModel.isProcessing)
-                    }
-
-                    SecureField("OpenAI API key", text: $viewModel.openAIAPIKey)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(viewModel.isProcessing)
-
-                    HStack(spacing: 10) {
-                        Button("Save API Key") {
-                            viewModel.saveOpenAIAPIKey()
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(viewModel.isProcessing)
-
-                        Button("Remove API Key") {
-                            viewModel.clearOpenAIAPIKey()
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(viewModel.isProcessing || viewModel.openAIAPIKey.isEmpty)
-                    }
-                }
-            }
-
-            Text(viewModel.translationAvailability.message)
-                .font(.footnote)
-                .foregroundStyle(viewModel.canTranslateReviewedDocument ? .secondary : Color.orange.opacity(0.95))
-
-            if let translationErrorMessage = viewModel.translationErrorMessage {
-                Text(translationErrorMessage)
-                    .font(.footnote)
-                    .foregroundStyle(Color.orange.opacity(0.95))
-            }
-        }
-        .padding(14)
-        .background(Color.white.opacity(0.03))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
     private func reviewPagePreviewCard(_ page: ReviewedPage) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Source Preview")
-                        .font(.subheadline.weight(.semibold))
-                    Text(URL(fileURLWithPath: page.sourcePath).lastPathComponent)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text("Whole page")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+        VStack(alignment: .leading, spacing: 10) {
+            PanelHeader(title: "Original", subtitle: URL(fileURLWithPath: page.sourcePath).lastPathComponent) {
+                EmptyView()
             }
 
             ReviewPagePreview(page: page)
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.white.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .cardStyle()
     }
 
     private func reviewPageTextEditorCard(_ page: ReviewedPage) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("OCR Text")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Edit the whole page as one text block")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+        VStack(alignment: .leading, spacing: 10) {
+            PanelHeader(title: "Text", subtitle: "Edit freely. Changes are saved with the file.") {
                 pageIssueBadge(page)
             }
 
@@ -1021,60 +1116,48 @@ struct ContentView: View {
                 get: { viewModel.pageReviewText(for: page) },
                 set: { viewModel.setPageReviewText($0, for: page) }
             ))
-            .font(.body.monospaced())
+            .font(.system(size: 17))
+            .lineSpacing(6)
             .scrollContentBackground(.hidden)
+            .environment(\.layoutDirection, .rightToLeft)
             .padding(12)
-            .background(Color.black.opacity(0.18))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
             )
 
-            HStack {
-                Text("\(page.lineCount) OCR line\(page.lineCount == 1 ? "" : "s") on this page")
-                    .font(.footnote)
+            if let selectedLine = viewModel.selectedReviewLine, selectedLine.hasChanges {
+                Label("Includes your line-by-line edits", systemImage: "checkmark")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                Spacer()
-                if let selectedLine = viewModel.selectedReviewLine,
-                   selectedLine.hasChanges {
-                    Text("Line review edits are already included here")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.white.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .cardStyle()
     }
 
     private func reviewLineReviewCard(_ page: ReviewedPage) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Line Review")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Inspect every line on this page with its cropped source")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+            PanelHeader(title: "Line by Line", subtitle: lineByLineSubtitle(page)) {
+                HStack(spacing: 12) {
+                    if page.issueCount > 0 {
+                        Toggle("Only lines to check", isOn: $showsFlaggedLinesOnly)
+                            .toggleStyle(.checkbox)
+                            .font(.callout)
+                    }
+                    pageIssueBadge(page)
                 }
-                Spacer()
-                pageIssueBadge(page)
-            }
-
-            HStack {
-                Text("\(page.lineCount) line\(page.lineCount == 1 ? "" : "s") on this page")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Spacer()
             }
 
             if !page.lines.isEmpty {
-                ScrollView(.vertical, showsIndicators: true) {
+                ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(page.lines) { line in
+                        ForEach(visibleLines(in: page)) { line in
                             compactLineReviewRow(line)
                         }
                     }
@@ -1083,408 +1166,313 @@ struct ContentView: View {
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "text.magnifyingglass")
-                        .font(.title2)
-                    Text("No lines available on this page")
-                        .font(.callout.weight(.medium))
-                    Text("Switch back to Page Review to edit the full page text.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .font(.largeTitle)
+                    Text("No lines on this page")
+                        .font(.headline)
+                    Text("Switch to Whole Page to edit the page text.")
+                        .font(.callout)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.white.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .cardStyle()
     }
 
     private func compactLineReviewRow(_ line: ReviewedLine) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            CompactReviewLinePreview(line: line)
+        HStack(alignment: .top, spacing: 16) {
+            if line.boundingBox != nil {
+                CompactReviewLinePreview(line: line)
+            }
 
             selectedLineEditorBody(line)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(12)
-        .background(Color.white.opacity(0.03))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(line.issue == nil ? Color.primary.opacity(0.025) : severityColor(line.issue!.severity).opacity(0.06))
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
         )
-    }
-
-    private func reviewLineRow(_ line: ReviewedLine) -> some View {
-        let issue = line.issue
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Line \(line.lineIndex)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    if line.hasChanges {
-                        Text("Edited")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                }
-                Spacer()
-                if let issue {
-                    Text(issue.severity.displayName)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(issue.severity == .critical ? Color.red.opacity(0.9) : Color.orange.opacity(0.9))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.05))
-                        .clipShape(Capsule())
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                if let issue {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Current OCR")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(issue.originalText)
-                            .font(.body.monospaced())
-                            .textSelection(.enabled)
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("OCR Line")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(line.originalText)
-                            .font(.body.monospaced())
-                            .textSelection(.enabled)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Text To Export")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField(
-                        "Edit the final text for export",
-                        text: Binding(
-                            get: { viewModel.reviewText(for: line) },
-                            set: { viewModel.setReviewText($0, for: line) }
-                        ),
-                        axis: .vertical
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...4)
-                }
-
-                if let issue {
-                    HStack(spacing: 10) {
-                        if issue.suggestedText != nil {
-                            Button("Use Suggestion") {
-                                viewModel.useSuggestedText(for: issue)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        Button("Restore OCR") {
-                            viewModel.restoreOriginalText(for: issue)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 10) {
-                            Button(viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue) ? "Asking Apple Intelligence..." : "Ask Apple Intelligence") {
-                                viewModel.suggestWithAppleIntelligence(for: issue)
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(!viewModel.canUseAppleIntelligence || viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue))
-
-                            if viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue) {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-
-                            if viewModel.appleIntelligenceSuggestion(for: issue) != nil {
-                                Button("Use AI Suggestion") {
-                                    viewModel.useAppleIntelligenceSuggestion(for: issue)
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-                        }
-
-                        if let error = viewModel.appleIntelligenceError(for: issue) {
-                            Text(error)
-                                .font(.footnote)
-                                .foregroundStyle(Color.orange.opacity(0.95))
-                        }
-                    }
-
-                    if let suggestedText = issue.suggestedText {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Suggested Review")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Label(suggestedText, systemImage: "wand.and.stars")
-                                .font(.callout)
-                                .foregroundStyle(.primary)
-                                .textSelection(.enabled)
-                        }
-                    }
-
-                    if let aiSuggestion = viewModel.appleIntelligenceSuggestion(for: issue) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Apple Intelligence Suggestion")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Text(aiSuggestion.correctedText)
-                                .font(.callout.monospaced())
-                                .textSelection(.enabled)
-                            Text(aiSuggestion.reason)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Text(issue.reasons.joined(separator: " "))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Button("Restore OCR") {
-                        viewModel.setReviewText(line.originalText, for: line)
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                if let confidence = line.confidence {
-                    Text("Confidence: \(confidence.formatted(.number.precision(.fractionLength(2))))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 12)
-        .background(issue == nil ? Color.clear : Color.white.opacity(0.025))
         .overlay(alignment: .leading) {
-            if let issue {
-                Rectangle()
-                    .fill(issue.severity == .critical ? Color.red.opacity(0.75) : Color.orange.opacity(0.75))
-                    .frame(width: 2)
-                    .padding(.vertical, 6)
+            if let issue = line.issue {
+                severityStripe(issue.severity)
             }
-        }
-        .overlay(alignment: .bottom) {
-            Divider().opacity(0.12)
         }
     }
 
     private func selectedLineEditorBody(_ line: ReviewedLine) -> some View {
         let issue = line.issue
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Line \(line.lineIndex)")
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Line \(line.lineIndex)")
+                    .font(.callout.weight(.medium))
+                if let issue {
+                    SeverityBadge(severity: issue.severity)
+                }
+                if line.hasChanges {
+                    Text("Edited")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    if line.hasChanges {
-                        Text("Edited")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.12)))
                 }
                 Spacer()
-                if let issue {
-                    Text(issue.severity.displayName)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(issue.severity == .critical ? Color.red.opacity(0.9) : Color.orange.opacity(0.9))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.05))
-                        .clipShape(Capsule())
+                if let confidence = line.confidence {
+                    ConfidenceMeter(value: Double(confidence))
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(issue == nil ? "OCR Line" : "Current OCR")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(issue?.originalText ?? line.originalText)
-                    .font(.body.monospaced())
-                    .textSelection(.enabled)
-            }
+            FieldCaption("Read as")
+            ArabicText(issue?.originalText ?? line.originalText, size: 16)
+                .foregroundStyle(.secondary)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Text To Export")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                TextField(
-                    "Edit the final text for export",
-                    text: Binding(
-                        get: { viewModel.reviewText(for: line) },
-                        set: { viewModel.setReviewText($0, for: line) }
-                    ),
-                    axis: .vertical
-                )
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(1...6)
-            }
+            FieldCaption("Save as")
+            ArabicTextField(
+                text: Binding(
+                    get: { viewModel.reviewText(for: line) },
+                    set: { viewModel.setReviewText($0, for: line) }
+                ),
+                lineLimit: 1...6
+            )
 
             if let issue {
-                HStack(spacing: 10) {
-                    if issue.suggestedText != nil {
-                        Button("Use Suggestion") {
-                            viewModel.useSuggestedText(for: issue)
-                        }
-                        .buttonStyle(.bordered)
-                    }
+                issueSuggestions(issue)
+                issueActions(issue)
 
-                    Button("Restore OCR") {
-                        viewModel.restoreOriginalText(for: issue)
-                    }
-                    .buttonStyle(.bordered)
+                if !issue.reasons.isEmpty {
+                    Label(issue.reasons.joined(separator: " "), systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        Button(viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue) ? "Asking Apple Intelligence..." : "Ask Apple Intelligence") {
-                            viewModel.suggestWithAppleIntelligence(for: issue)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(!viewModel.canUseAppleIntelligence || viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue))
-
-                        if viewModel.isGeneratingAppleIntelligenceSuggestion(for: issue) {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-
-                        if viewModel.appleIntelligenceSuggestion(for: issue) != nil {
-                            Button("Use AI Suggestion") {
-                                viewModel.useAppleIntelligenceSuggestion(for: issue)
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
+            } else if line.hasChanges {
+                HStack {
+                    Spacer()
+                    Button {
+                        viewModel.setReviewText(line.originalText, for: line)
+                    } label: {
+                        Label("Undo", systemImage: "arrow.uturn.backward")
                     }
-
-                    if let error = viewModel.appleIntelligenceError(for: issue) {
-                        Text(error)
-                            .font(.footnote)
-                            .foregroundStyle(Color.orange.opacity(0.95))
-                    }
+                    .buttonStyle(.borderless)
                 }
-
-                if let suggestedText = issue.suggestedText {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Suggested Review")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Label(suggestedText, systemImage: "wand.and.stars")
-                            .font(.callout)
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
-                    }
-                }
-
-                if let aiSuggestion = viewModel.appleIntelligenceSuggestion(for: issue) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Apple Intelligence Suggestion")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(aiSuggestion.correctedText)
-                            .font(.callout.monospaced())
-                            .textSelection(.enabled)
-                        Text(aiSuggestion.reason)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Text(issue.reasons.joined(separator: " "))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            } else {
-                Button("Restore OCR") {
-                    viewModel.setReviewText(line.originalText, for: line)
-                }
-                .buttonStyle(.bordered)
-            }
-
-            if let confidence = line.confidence {
-                Text("Confidence: \(confidence.formatted(.number.precision(.fractionLength(2))))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }
 
     private func reviewPageChip(page: ReviewedPage, index: Int, isSelected: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(pageStatusColor(page))
+                .frame(width: 7, height: 7)
             Text(pageChipTitle(page, index: index))
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.primary)
-            HStack(spacing: 8) {
-                if page.criticalCount > 0 {
-                    Text("\(page.criticalCount) critical")
-                        .foregroundStyle(Color.red.opacity(0.95))
-                }
-                if page.warningCount > 0 {
-                    Text("\(page.warningCount) warning")
-                        .foregroundStyle(Color.orange.opacity(0.95))
-                }
-                if page.issueCount == 0 {
-                    Text("Clean")
-                        .foregroundStyle(.secondary)
-                }
+                .font(.callout.weight(isSelected ? .semibold : .regular))
+            if page.issueCount > 0 {
+                Text("\(page.issueCount)")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
             }
-            .font(.caption)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(isSelected ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.4) : Color.white.opacity(0.08), lineWidth: 1)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(
+            Capsule().fill(isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
         )
+        .overlay(
+            Capsule().strokeBorder(isSelected ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+        )
+        .help(pageChipHelp(page))
     }
 
-    private func pageCountBadge(title: String, count: Int, color: Color) -> some View {
-        Text("\(title): \(count)")
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(color)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.05))
-            .clipShape(Capsule())
+    private func pageStatusColor(_ page: ReviewedPage) -> Color {
+        if page.criticalCount > 0 { return .red }
+        if page.warningCount > 0 { return .orange }
+        return .green
     }
 
-    private func reviewPageTitle(_ page: ReviewedPage) -> String {
-        if let pageNumber = page.pageNumber {
-            return "\(URL(fileURLWithPath: page.sourcePath).lastPathComponent) page \(pageNumber)"
+    private func pageChipHelp(_ page: ReviewedPage) -> String {
+        if page.issueCount == 0 {
+            return "No uncertain lines"
         }
-        return URL(fileURLWithPath: page.sourcePath).lastPathComponent
+        var parts: [String] = []
+        if page.criticalCount > 0 { parts.append("\(page.criticalCount) critical") }
+        if page.warningCount > 0 { parts.append("\(page.warningCount) warning\(page.warningCount == 1 ? "" : "s")") }
+        return parts.joined(separator: ", ")
     }
 
     @ViewBuilder
     private func pageIssueBadge(_ page: ReviewedPage) -> some View {
         if page.issueCount > 0 {
-            Text("\(page.issueCount) flagged")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(Color.orange.opacity(0.95))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.05))
-                .clipShape(Capsule())
+            Label("\(page.issueCount) to check", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(page.criticalCount > 0 ? Color.red : Color.orange)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill((page.criticalCount > 0 ? Color.red : Color.orange).opacity(0.12)))
+        } else {
+            Label("Looks good", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.green)
         }
+    }
+
+    private func severityStripe(_ severity: OCRReviewSeverity) -> some View {
+        UnevenStripe()
+            .fill(severityColor(severity))
+            .frame(width: 4)
+            .padding(.vertical, 1)
+    }
+
+    private var noPictureNote: some View {
+        Label("No picture for this line: its text came straight from the PDF. Choose \"Always Read the Page\" to compare against the scan.", systemImage: "photo.badge.exclamationmark")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func visibleLines(in page: ReviewedPage) -> [ReviewedLine] {
+        guard showsFlaggedLinesOnly, page.issueCount > 0 else {
+            return page.lines
+        }
+        return page.lines.filter { $0.issue != nil }
+    }
+
+    private func lineByLineSubtitle(_ page: ReviewedPage) -> String {
+        if page.lines.contains(where: { $0.boundingBox != nil }) {
+            return "Each line next to the part of the page it came from."
+        }
+        return "This page's text came from the PDF itself, so there are no line pictures."
+    }
+
+    // MARK: - Footer
+
+    private var footerBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: statusStyle.symbolName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(statusStyle.color)
+
+            Text(statusStyle.title)
+                .font(.callout.weight(.semibold))
+
+            Text(statusStyle == .error ? viewModel.statusMessage : viewModel.statusDetail)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(statusStyle == .error ? viewModel.statusMessage : viewModel.statusDetail)
+
+            Spacer(minLength: 16)
+
+            if viewModel.isProcessing {
+                ProgressView(value: viewModel.progressValue)
+                    .progressViewStyle(.linear)
+                    .frame(width: 140)
+                if let estimate = viewModel.estimatedTimeRemaining {
+                    Text(estimate)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .overlay(alignment: .top) {
+            Divider()
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var queueTitle: String {
+        let count = viewModel.droppedURLs.count
+        return count == 1 ? "1 Item Ready" : "\(count) Items Ready"
+    }
+
+    private var settingsSummary: String {
+        let text: String
+        switch viewModel.outputMode {
+        case .both: text = "Both versions"
+        case .withHarakat: text = "With harakat"
+        case .withoutHarakat: text = "Without harakat"
+        }
+        let format: String
+        switch viewModel.exportChoice {
+        case .text: format = "Text files"
+        case .searchablePDF: format = "Searchable PDF"
+        case .both: format = "Text + PDF"
+        }
+        return "\(text) · \(format) · \(viewModel.outputDirectory.lastPathComponent)"
+    }
+
+    private func abbreviatedPath(_ url: URL) -> String {
+        (url.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    private func presentFilePicker() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.image, .pdf, .folder]
+        panel.prompt = "Add"
+        panel.message = "Choose photos, scans, PDFs or folders to read."
+
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else {
+            return
+        }
+        _ = handleDrop(panel.urls.map(Self.itemProvider(for:)))
+    }
+
+    /// Adds new items to the current list instead of replacing it, unless the
+    /// previous batch has already been saved.
+    @discardableResult
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        let keepsExisting = viewModel.generatedFiles.isEmpty && !viewModel.hasPendingExport
+        let existing = keepsExisting ? viewModel.droppedURLs.map(Self.itemProvider(for:)) : []
+        if !keepsExisting {
+            viewModel.generatedFiles = []
+        }
+        return viewModel.handleDrop(providers: existing + providers)
+    }
+
+    private static func itemProvider(for url: URL) -> NSItemProvider {
+        NSItemProvider(item: url as NSURL, typeIdentifier: UTType.fileURL.identifier)
+    }
+
+    private func removeFile(_ url: URL) {
+        viewModel.droppedURLs.removeAll { $0 == url }
+        if viewModel.droppedURLs.isEmpty {
+            clearFiles()
+        }
+    }
+
+    private func clearFiles() {
+        viewModel.droppedURLs = []
+        viewModel.statusMessage = "Drop images or folders to begin."
+        viewModel.statusDetail = "Drop images or folders to begin."
+    }
+
+    private func reviewPageTitle(_ page: ReviewedPage) -> String {
+        let name = URL(fileURLWithPath: page.sourcePath).lastPathComponent
+        if let pageNumber = page.pageNumber {
+            return "\(name) · Page \(pageNumber)"
+        }
+        return name
     }
 
     private func pageChipTitle(_ page: ReviewedPage, index: Int) -> String {
         if let pageNumber = page.pageNumber {
             return "Page \(pageNumber)"
         }
-        return "Item \(index + 1)"
+        return URL(fileURLWithPath: page.sourcePath).deletingPathExtension().lastPathComponent
     }
 
     private func affectedPageCount(_ report: OCRReviewReport) -> Int {
@@ -1497,55 +1485,423 @@ struct ContentView: View {
 
     private func issueLocation(_ issue: OCRReviewIssue) -> String {
         if let pageNumber = issue.pageNumber {
-            return "page \(pageNumber), line \(issue.lineIndex)"
+            return "Page \(pageNumber), line \(issue.lineIndex)"
         }
-        return "line \(issue.lineIndex)"
+        return "Line \(issue.lineIndex)"
     }
+}
 
-    private var footerBar: some View {
-        HStack(spacing: 14) {
-            StatusIndicator(style: statusStyle)
+// MARK: - Shared styling
+
+private func severityColor(_ severity: OCRReviewSeverity) -> Color {
+    switch severity {
+    case .critical:
+        return .red
+    case .warning:
+        return .orange
+    case .info:
+        return .blue
+    }
+}
+
+private struct CardStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .shadow(color: Color.black.opacity(0.06), radius: 3, y: 1)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+private extension View {
+    func cardStyle() -> some View {
+        modifier(CardStyle())
+    }
+}
+
+/// A thin bar with rounded left corners, used to mark a card's severity.
+private struct UnevenStripe: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(roundedRect: rect, cornerSize: CGSize(width: 2, height: 2))
+    }
+}
+
+private struct SidebarSection<Content: View>: View {
+    let title: String
+    let footnote: String?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 4)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(statusStyle.title)
-                    .font(.callout.weight(.semibold))
-                Text(viewModel.statusDetail)
-                    .font(.footnote)
+                content()
+            }
+            .padding(4)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.04))
+            )
+
+            if let footnote {
+                Text(footnote)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .padding(.horizontal, 4)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            Spacer(minLength: 16)
-
-            if viewModel.isProcessing {
-                ProgressView(value: viewModel.progressValue)
-                    .progressViewStyle(.linear)
-                    .frame(width: 180)
-            }
-
-            if let estimate = viewModel.estimatedTimeRemaining {
-                Text(estimate)
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-        .background(.regularMaterial.opacity(0.82))
-        .overlay(alignment: .top) {
-            Divider().opacity(0.45)
         }
     }
+}
 
-    private var sidebarPanelFill: some ShapeStyle {
-        LinearGradient(
-            colors: [
-                Color.white.opacity(0.07),
-                Color.white.opacity(0.03),
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
+/// One choice in a group of mutually exclusive options (radio-button style).
+private struct OptionRow: View {
+    let title: String
+    let subtitle: String
+    let symbol: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14))
+                    .frame(width: 20)
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.callout.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 6)
+
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.5))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(backgroundFill)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var backgroundFill: Color {
+        if isSelected {
+            return Color.accentColor.opacity(0.14)
+        }
+        return isHovering ? Color.primary.opacity(0.05) : Color.clear
+    }
+}
+
+private struct QueuedFileRow: View {
+    let url: URL
+    let onRemove: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable()
+                .frame(width: 30, height: 30)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(url.lastPathComponent)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(kindDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .opacity(isHovering ? 1 : 0)
+            .help("Remove from list")
+            .accessibilityLabel("Remove \(url.lastPathComponent)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(isHovering ? Color.primary.opacity(0.04) : Color.clear)
+        .onHover { isHovering = $0 }
+    }
+
+    private var kindDescription: String {
+        if url.hasDirectoryPath {
+            return "Folder"
+        }
+        switch url.pathExtension.lowercased() {
+        case "pdf":
+            return "PDF document"
+        case "":
+            return "File"
+        default:
+            return "\(url.pathExtension.uppercased()) image"
+        }
+    }
+}
+
+private struct GeneratedFileRow: View {
+    let url: URL
+    let tag: String?
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable()
+                .frame(width: 30, height: 30)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(url.lastPathComponent)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let tag {
+                    Text(tag)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Button("Open") {
+                    NSWorkspace.shared.open(url)
+                }
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .help("Show in Finder")
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(isHovering ? Color.primary.opacity(0.04) : Color.clear)
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+        .onTapGesture(count: 2) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+private struct StatChip: View {
+    let value: Int
+    let label: String
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text("\(value)")
+                .font(.callout.weight(.bold).monospacedDigit())
+            Text(label)
+                .font(.callout)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Capsule().fill(color.opacity(0.12)))
+    }
+}
+
+private struct SeverityBadge: View {
+    let severity: OCRReviewSeverity
+
+    var body: some View {
+        Text(severity.displayName)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(severityColor(severity))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(severityColor(severity).opacity(0.14)))
+    }
+}
+
+private struct ConfidenceMeter: View {
+    let value: Double
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ProgressView(value: min(max(value, 0), 1))
+                .progressViewStyle(.linear)
+                .tint(color)
+                .frame(width: 54)
+            Text("\(Int((value * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .help("How sure the app is about this line")
+    }
+
+    private var color: Color {
+        if value >= 0.8 { return .green }
+        if value >= 0.5 { return .orange }
+        return .red
+    }
+}
+
+private struct FieldCaption: View {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        Text(text.uppercased())
+            .font(.caption2.weight(.semibold))
+            .tracking(0.6)
+            .foregroundStyle(.secondary)
+    }
+}
+
+/// Arabic text, right-aligned and in a proportional font so harakat stay readable.
+private struct ArabicText: View {
+    let text: String
+    let size: CGFloat
+
+    init(_ text: String, size: CGFloat) {
+        self.text = text
+        self.size = size
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: size))
+            .lineSpacing(4)
+            .multilineTextAlignment(.trailing)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .textSelection(.enabled)
+    }
+}
+
+private struct ArabicTextField: View {
+    @Binding var text: String
+    let lineLimit: ClosedRange<Int>
+
+    var body: some View {
+        TextField("Type the correct text", text: $text, axis: .vertical)
+            .font(.system(size: 17))
+            .lineLimit(lineLimit)
+            .multilineTextAlignment(.trailing)
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+    }
+}
+
+private struct SuggestionCallout: View {
+    let title: String
+    let symbol: String
+    let text: String
+    let detail: String?
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            ArabicText(text, size: 16)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(0.08))
         )
+    }
+}
+
+private struct SettingRow<Content: View>: View {
+    let label: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(width: 84, alignment: .trailing)
+            content()
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct PanelHeader<Accessory: View>: View {
+    let title: String
+    let subtitle: String
+    @ViewBuilder let accessory: () -> Accessory
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.headline)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            accessory()
+        }
     }
 }
 
@@ -1568,47 +1924,6 @@ private struct ReviewPagePreview: View {
             previewImage = ReviewPreviewRenderer.pageImage(sourcePath: page.sourcePath, pageNumber: page.pageNumber)
             didLoad = true
         }
-    }
-}
-
-private struct ReviewLinePreview: View {
-    let line: ReviewedLine?
-
-    @State private var previewImage: NSImage?
-    @State private var didLoad = false
-
-    var body: some View {
-        ZoomableReviewSurface(
-            image: previewImage,
-            didLoad: didLoad,
-            unavailableTitle: unavailableTitle,
-            unavailableMessage: unavailableMessage,
-            viewportSize: nil,
-            showsCompactControls: false
-        )
-        .task(id: line?.id) {
-            guard let line else {
-                previewImage = nil
-                didLoad = true
-                return
-            }
-            previewImage = ReviewPreviewRenderer.image(for: line)
-            didLoad = true
-        }
-    }
-
-    private var unavailableTitle: String {
-        if line == nil {
-            return "No line selected"
-        }
-        return "Line crop unavailable"
-    }
-
-    private var unavailableMessage: String {
-        if let line, line.boundingBox == nil {
-            return "This line has no crop geometry, likely because it came from embedded PDF text."
-        }
-        return "Select a line to inspect its cropped source."
     }
 }
 
@@ -1673,8 +1988,8 @@ private struct ZoomableReviewSurface: View {
     @State private var isDragging = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 0) {
                 Button {
                     zoomScale = max(1.0, zoomScale - 0.25)
                     if zoomScale == 1.0 {
@@ -1682,37 +1997,46 @@ private struct ZoomableReviewSurface: View {
                         dragOffset = .zero
                     }
                 } label: {
-                    Image(systemName: "minus")
+                    Image(systemName: "minus.magnifyingglass")
+                        .frame(width: 24, height: 20)
                 }
-                .buttonStyle(.bordered)
-                .disabled(image == nil)
-                .controlSize(showsCompactControls ? .small : .regular)
+                .disabled(image == nil || zoomScale <= 1.0)
+                .help("Zoom out")
 
                 Text("\(Int(zoomScale * 100))%")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .frame(minWidth: 42)
+                    .frame(minWidth: 40)
 
                 Button {
                     zoomScale = min(4.0, zoomScale + 0.25)
                 } label: {
-                    Image(systemName: "plus")
+                    Image(systemName: "plus.magnifyingglass")
+                        .frame(width: 24, height: 20)
                 }
-                .buttonStyle(.bordered)
-                .disabled(image == nil)
-                .controlSize(showsCompactControls ? .small : .regular)
+                .disabled(image == nil || zoomScale >= 4.0)
+                .help("Zoom in")
 
-                Button("Fit") {
+                Divider()
+                    .frame(height: 14)
+                    .padding(.horizontal, 4)
+
+                Button {
                     zoomScale = 1.0
                     committedOffset = .zero
                     dragOffset = .zero
+                } label: {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .frame(width: 24, height: 20)
                 }
-                .buttonStyle(.bordered)
-                .disabled(image == nil)
-                .controlSize(showsCompactControls ? .small : .regular)
-
-                Spacer()
+                .disabled(image == nil || zoomScale == 1.0)
+                .help("Fit to view")
             }
+            .buttonStyle(.borderless)
+            .controlSize(showsCompactControls ? .small : .regular)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.primary.opacity(0.05)))
 
             GeometryReader { geometry in
                 let viewport = resolvedViewportSize(in: geometry.size)
@@ -1812,11 +2136,11 @@ private struct ZoomableReviewSurface: View {
                 alignment: .center
             )
             .frame(maxWidth: viewportSize == nil ? .infinity : nil, maxHeight: .infinity)
-            .background(Color.black.opacity(0.22))
+            .background(Color(nsColor: .underPageBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
             )
         }
         .onChange(of: image == nil) { _ in
@@ -1897,32 +2221,37 @@ private enum ViewStatusStyle {
     case idle
     case ready
     case processing
+    case reviewing
     case success
     case error
 
     var title: String {
         switch self {
         case .idle:
-            return "Waiting for Files"
+            return "No Files Yet"
         case .ready:
-            return "Ready to Process"
+            return "Ready"
         case .processing:
-            return "Processing Files"
+            return "Reading"
+        case .reviewing:
+            return "Waiting for Review"
         case .success:
-            return "Export Complete"
+            return "Saved"
         case .error:
-            return "Attention Needed"
+            return "Needs Attention"
         }
     }
 
     var symbolName: String {
         switch self {
         case .idle:
-            return "clock"
+            return "circle.dashed"
         case .ready:
-            return "checkmark.circle"
+            return "circle.fill"
         case .processing:
-            return "waveform.path.ecg"
+            return "arrow.triangle.2.circlepath"
+        case .reviewing:
+            return "eye.fill"
         case .success:
             return "checkmark.circle.fill"
         case .error:
@@ -1937,44 +2266,13 @@ private enum ViewStatusStyle {
         case .ready:
             return .accentColor
         case .processing:
+            return .blue
+        case .reviewing:
             return .orange
         case .success:
             return .green
         case .error:
             return .red
-        }
-    }
-}
-
-private struct SelectionPill: View {
-    let isSelected: Bool
-
-    var body: some View {
-        ZStack(alignment: isSelected ? .trailing : .leading) {
-            Capsule()
-                .fill(isSelected ? Color.accentColor.opacity(0.9) : Color.white.opacity(0.12))
-                .frame(width: 42, height: 24)
-
-            Circle()
-                .fill(.white.opacity(isSelected ? 0.95 : 0.75))
-                .frame(width: 18, height: 18)
-                .padding(.horizontal, 3)
-        }
-    }
-}
-
-private struct StatusIndicator: View {
-    let style: ViewStatusStyle
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(style.color.opacity(0.14))
-                .frame(width: 34, height: 34)
-
-            Image(systemName: style.symbolName)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(style.color)
         }
     }
 }
