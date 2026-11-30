@@ -101,13 +101,14 @@ public struct OCRService {
             case .preferEmbeddedText:
                 let extractedPDFText = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-                if !extractedPDFText.isEmpty {
+                // Garbled text layers (broken Arabic font maps are common) are OCRed instead.
+                if EmbeddedPDFTextQuality.isUsable(extractedPDFText) {
                     result = OCRResult(
                         sourcePath: url.path,
                         pageNumber: pageIndex + 1,
-                        lines: Self.makeTextLines(from: extractedPDFText)
+                        lines: makeTextLines(from: extractedPDFText)
                     )
-                } else if let renderedPage = Self.renderPDFPage(page) {
+                } else if let renderedPage = Self.renderPDFPage(page, scale: ocrRenderScale) {
                     result = OCRResult(
                         sourcePath: url.path,
                         pageNumber: pageIndex + 1,
@@ -117,7 +118,7 @@ public struct OCRService {
                     throw AppleVisionError.unableToRenderPDFPage(url.path, pageIndex + 1)
                 }
             case .ocrOnly:
-                guard let renderedPage = Self.renderPDFPage(page) else {
+                guard let renderedPage = Self.renderPDFPage(page, scale: ocrRenderScale) else {
                     throw AppleVisionError.unableToRenderPDFPage(url.path, pageIndex + 1)
                 }
                 result = OCRResult(
@@ -144,70 +145,183 @@ public struct OCRService {
     }
 
     private func recognizeText(in image: CGImage, orientation: CGImagePropertyOrientation) throws -> [OCRLine] {
+        let request = makeRecognitionRequest()
+        let handler = VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:])
+        try handler.perform([request])
+
+        var lines = (request.results ?? []).compactMap(makeLine(from:))
+
+        // Crops are taken from the unrotated bitmap, so only refine when the boxes match it.
+        if options.refinesLowConfidenceLines, orientation == .up {
+            lines = refineLowConfidenceLines(lines, in: image)
+        }
+
+        return OCRLineOrdering.readingOrder(lines)
+    }
+
+    private func makeRecognitionRequest() -> VNRecognizeTextRequest {
         let request = VNRecognizeTextRequest(completionHandler: nil)
         request.recognitionLevel = options.recognitionLevel
         request.usesLanguageCorrection = options.usesLanguageCorrection
 
-        if !options.recognitionLanguages.isEmpty {
-            request.recognitionLanguages = options.recognitionLanguages
+        if options.minimumTextHeight > 0 {
+            request.minimumTextHeight = options.minimumTextHeight
         }
 
-        let handler = VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:])
-        try handler.perform([request])
-
-        let observations = request.results ?? []
-
-        var lines: [RecognizedLine] = []
-        lines.reserveCapacity(observations.count)
-
-        for observation in observations {
-            var recognizedCandidates: [VNRecognizedText] = []
-
-            for candidate in observation.topCandidates(3) {
-                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else {
-                    continue
-                }
-
-                guard !recognizedCandidates.contains(where: {
-                    $0.string.trimmingCharacters(in: .whitespacesAndNewlines) == text
-                }) else {
-                    continue
-                }
-
-                recognizedCandidates.append(candidate)
-            }
-
-            guard let primaryCandidate = recognizedCandidates.first else {
-                continue
-            }
-
-            let candidates = recognizedCandidates.map { candidate in
-                OCRCandidate(
-                    text: candidate.string.trimmingCharacters(in: .whitespacesAndNewlines),
-                    confidence: candidate.confidence
-                )
-            }
-
-            lines.append(RecognizedLine(
-                line: OCRLine(
-                    text: primaryCandidate.string.trimmingCharacters(in: .whitespacesAndNewlines),
-                    confidence: primaryCandidate.confidence,
-                    boundingBox: OCRBoundingBox(rect: observation.boundingBox),
-                    candidates: candidates,
-                    words: extractWords(from: primaryCandidate)
-                ),
-                boundingBox: observation.boundingBox
-            ))
+        let languages = Self.resolveLanguages(options.recognitionLanguages, for: request)
+        if languages.isEmpty {
+            request.automaticallyDetectsLanguage = true
+        } else {
+            request.recognitionLanguages = languages
         }
 
-        return lines.sorted(by: RecognizedLine.isBefore).map { $0.line }
+        return request
     }
 
-    private static func makeTextLines(from text: String) -> [OCRLine] {
+    /// Maps requested codes onto what this OS's recognizer supports ("ar" → "ar-SA") and drops
+    /// the ones it can't read, so an unsupported code doesn't make Vision fail or silently fall
+    /// back to English-only recognition.
+    static func resolveLanguages(_ requested: [String], for request: VNRecognizeTextRequest) -> [String] {
+        guard !requested.isEmpty,
+              let supported = try? request.supportedRecognitionLanguages(),
+              !supported.isEmpty
+        else {
+            return requested
+        }
+
+        var resolved: [String] = []
+        for code in requested {
+            let lowered = code.lowercased()
+            let match = supported.first { $0.lowercased() == lowered }
+                ?? supported.first { $0.lowercased().hasPrefix(lowered + "-") }
+                ?? supported.first { lowered.hasPrefix($0.lowercased() + "-") }
+            if let match, !resolved.contains(match) {
+                resolved.append(match)
+            }
+        }
+        return resolved
+    }
+
+    private func makeLine(from observation: VNRecognizedTextObservation) -> OCRLine? {
+        var candidates: [(candidate: VNRecognizedText, text: String)] = []
+
+        for candidate in observation.topCandidates(3) {
+            let text = clean(candidate.string)
+            guard !text.isEmpty, !candidates.contains(where: { $0.text == text }) else {
+                continue
+            }
+            candidates.append((candidate, text))
+        }
+
+        guard let primary = candidates.first else {
+            return nil
+        }
+
+        return OCRLine(
+            text: primary.text,
+            confidence: primary.candidate.confidence,
+            boundingBox: OCRBoundingBox(rect: observation.boundingBox),
+            candidates: candidates.map { OCRCandidate(text: $0.text, confidence: $0.candidate.confidence) },
+            words: extractWords(from: primary.candidate)
+        )
+    }
+
+    // MARK: - Low-confidence refinement
+
+    /// Caps the extra Vision passes per page so a badly degraded scan can't take minutes.
+    private static let maximumRefinementsPerImage = 40
+
+    private func refineLowConfidenceLines(_ lines: [OCRLine], in image: CGImage) -> [OCRLine] {
+        let enhancer = OCRImageEnhancer()
+        var remaining = Self.maximumRefinementsPerImage
+
+        return lines.map { line in
+            guard remaining > 0,
+                  let confidence = line.confidence,
+                  confidence < options.lowConfidenceThreshold,
+                  let box = line.boundingBox
+            else {
+                return line
+            }
+            remaining -= 1
+            return autoreleasepool {
+                (try? refine(line, box: box, confidence: confidence, in: image, enhancer: enhancer)) ?? line
+            }
+        }
+    }
+
+    private func refine(
+        _ line: OCRLine,
+        box: OCRBoundingBox,
+        confidence: Float,
+        in image: CGImage,
+        enhancer: OCRImageEnhancer
+    ) throws -> OCRLine? {
+        guard let crop = enhancer.enhancedCrop(of: image, line: box) else {
+            return nil
+        }
+
+        let request = makeRecognitionRequest()
+        try VNImageRequestHandler(cgImage: crop.image, orientation: .up, options: [:]).perform([request])
+
+        // Keep only observations centered on the line itself, not slivers of its neighbors.
+        let pieces = OCRLineOrdering.readingOrder(
+            (request.results ?? [])
+                .filter { (0.2 ... 0.8).contains($0.boundingBox.midY) }
+                .compactMap(makeLine(from:))
+        )
+        guard !pieces.isEmpty else {
+            return nil
+        }
+
+        let text = pieces.map(\.text).joined(separator: " ")
+        let characterCount = pieces.reduce(0) { $0 + $1.text.count }
+        let refinedConfidence = pieces.reduce(Float(0)) {
+            $0 + ($1.confidence ?? 0) * Float($1.text.count)
+        } / Float(max(characterCount, 1))
+
+        // Only take the second reading when it is clearly more confident and didn't lose or
+        // invent large parts of the line.
+        let lengthRatio = Double(text.count) / Double(max(line.text.count, 1))
+        guard refinedConfidence >= confidence + 0.05, (0.6 ... 1.6).contains(lengthRatio) else {
+            return nil
+        }
+
+        var candidates = pieces.count == 1
+            ? pieces[0].candidates
+            : [OCRCandidate(text: text, confidence: refinedConfidence)]
+        for original in line.candidates where !candidates.contains(where: { $0.text == original.text }) {
+            candidates.append(original)
+        }
+
+        let words = pieces.flatMap(\.words).map { word in
+            OCRWord(text: word.text, confidence: word.confidence, boundingBox: word.boundingBox.mapped(into: crop.region))
+        }
+
+        return OCRLine(
+            text: text,
+            confidence: refinedConfidence,
+            boundingBox: line.boundingBox,
+            candidates: Array(candidates.prefix(5)),
+            words: words
+        )
+    }
+
+    // MARK: - Text helpers
+
+    private func clean(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return options.normalizesText ? OCRTextNormalizer.normalize(trimmed) : trimmed
+    }
+
+    private var ocrRenderScale: CGFloat {
+        CGFloat(max(1, options.pdfRenderScale))
+    }
+
+    private func makeTextLines(from text: String) -> [OCRLine] {
         text
             .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { clean(String($0)) }
             .filter { !$0.isEmpty }
             .map { OCRLine(text: $0) }
     }
@@ -222,7 +336,7 @@ public struct OCRService {
                 return
             }
 
-            let trimmed = substring.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = clean(substring)
             guard !trimmed.isEmpty else {
                 return
             }
@@ -261,13 +375,16 @@ public struct OCRService {
         return .up
     }
 
-    public static func renderPDFPage(_ page: PDFPage) -> CGImage? {
+    /// Largest bitmap side OCR rasterizes to; keeps poster-sized pages from exhausting memory.
+    static let maximumRenderedDimension: CGFloat = 8000
+
+    public static func renderPDFPage(_ page: PDFPage, scale requestedScale: CGFloat = 2.0) -> CGImage? {
         let bounds = normalizedPDFPageBounds(for: page)
         guard bounds.width > 0, bounds.height > 0 else {
             return nil
         }
 
-        let scale: CGFloat = 2.0
+        let scale = max(0.1, min(requestedScale, maximumRenderedDimension / max(bounds.width, bounds.height)))
         let width = Int(bounds.width * scale)
         let height = Int(bounds.height * scale)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -323,21 +440,6 @@ public struct OCRService {
         }
 
         return max(total, 1)
-    }
-}
-
-struct RecognizedLine {
-    let line: OCRLine
-    let boundingBox: CGRect
-
-    static func isBefore(_ lhs: RecognizedLine, _ rhs: RecognizedLine) -> Bool {
-        let verticalDelta = abs(lhs.boundingBox.midY - rhs.boundingBox.midY)
-
-        if verticalDelta > 0.02 {
-            return lhs.boundingBox.midY > rhs.boundingBox.midY
-        }
-
-        return lhs.boundingBox.minX < rhs.boundingBox.minX
     }
 }
 
